@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { QUESTIONS } from './questions.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
 const $ = (id) => document.getElementById(id);
@@ -933,6 +934,12 @@ function guide(t, danger = false) {
 }
 
 function spawn() {
+  clearQuiz();
+  quizDeck = shuffle(QUESTIONS.slice());
+  correctAnswers = 0;
+  quizBonus = 0;
+  invulnT = 0;
+  updateShield(0);
   P.x = wx(9);
   P.z = wz(14);
   P.a = Math.PI;
@@ -981,6 +988,15 @@ function spawn() {
 const keys = {};
 addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
+  if (mode === 'quiz') {
+    if ([' ', 'enter', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'escape'].includes(k)) e.preventDefault();
+    if (!e.repeat) {
+      const n = { '1': 0, '2': 1, '3': 2 }[k];
+      if (n !== undefined) { e.preventDefault(); answerQuiz(n); }
+      else if (k === 'm') toggleMute();
+    }
+    return;
+  }
   keys[k] = true;
   if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
   if (k === 'shift') setSneak(true);
@@ -996,6 +1012,7 @@ addEventListener('keydown', (e) => {
 addEventListener('keyup', (e) => {
   const k = e.key.toLowerCase();
   keys[k] = false;
+  if (mode === 'quiz') return;
   if (k === 'shift') setSneak(false);
 });
 
@@ -1167,7 +1184,7 @@ function act() {
 }
 
 function triggerAlarm(why) {
-  if (alarmT > 0) return;
+  if (alarmT > 0 || invulnT > 0) return;
   alarmT = 12;
   doorsLocked = true;
   doorMeshes.forEach((d) => (d.visible = true));
@@ -1180,6 +1197,179 @@ function triggerAlarm(why) {
   });
 }
 
+// ---------- Quiz when caught by a guard ----------
+let quizDeck = [];
+let quiz = null;
+let quizTimer = null;
+let correctAnswers = 0;
+let quizBonus = 0;
+let invulnT = 0;
+
+const shield = new THREE.Mesh(
+  new THREE.SphereGeometry(0.95, 24, 16),
+  new THREE.MeshBasicMaterial({ color: '#61ffdf', transparent: true, opacity: 0.24, depthWrite: false, side: THREE.DoubleSide })
+);
+shield.scale.set(0.62, 1.08, 0.62);
+shield.position.y = 1.05;
+shield.visible = false;
+thief.root.add(shield);
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function clearQuiz() {
+  if (quizTimer) clearTimeout(quizTimer);
+  quizTimer = null;
+  quiz = null;
+  $('quiz').hidden = true;
+  document.body.classList.remove('quiz-open');
+}
+
+function clearQuizInput() {
+  Object.keys(keys).forEach((k) => { keys[k] = false; });
+  joy.ptr = null;
+  joy.x = joy.y = 0;
+  joyKnob.style.transform = '';
+  orbitPtr = null;
+  P.vx = P.vz = 0;
+}
+
+function openQuiz(guard) {
+  if (mode !== 'play' || invulnT > 0) return;
+  if (!quizDeck.length) quizDeck = shuffle(QUESTIONS.slice());
+  const entry = quizDeck.pop();
+  const answers = shuffle([
+    { text: entry[2], correct: true },
+    { text: entry[3], correct: false },
+    { text: entry[4], correct: false },
+  ]);
+  quiz = { guard, entry, answers, answered: false, openedAt: performance.now() };
+  mode = 'quiz';
+  clearQuizInput();
+  animateChar(thief, P.phase, 0, sneak, false);
+  guards.forEach((gd) => animateChar(gd.ch, gd.phase, 0, false, true));
+
+  $('quizCategory').textContent = 'TE-A PRINS PAZNICUL · ' + entry[0].toUpperCase();
+  $('quizQuestion').textContent = entry[1];
+  $('quizFeedback').textContent = '';
+  $('quizFeedback').className = '';
+  const box = $('quizAnswers');
+  box.innerHTML = '';
+  answers.forEach((a, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'quiz-answer';
+    const n = document.createElement('span');
+    n.className = 'quiz-num';
+    n.textContent = String(i + 1);
+    const t = document.createElement('span');
+    t.textContent = a.text;
+    b.append(n, t);
+    b.addEventListener('click', () => answerQuiz(i));
+    box.appendChild(b);
+  });
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  $('quiz').hidden = false;
+  $('quiz').scrollTop = 0;
+  document.body.classList.add('quiz-open');
+  tone(330, 0.16, 'triangle', 0.12, -80);
+}
+
+function updateShield(dt) {
+  if (invulnT > 0) invulnT = Math.max(0, invulnT - dt);
+  const active = invulnT > 0;
+  shield.visible = active;
+  if (active) {
+    shield.material.opacity = 0.18 + 0.14 * (0.5 + 0.5 * Math.sin(invulnT * 12));
+    playerRing.material.color.set('#ffffff');
+  } else {
+    playerRing.material.color.set('#61ffdf');
+  }
+  // Blink a subtle part of the thief while keeping the character clearly visible.
+  playerRing.visible = !active || Math.floor(invulnT * 6) % 2 === 0;
+}
+
+function turnGuardAway(gd) {
+  const away = Math.atan2(gd.x - P.x, gd.z - P.z);
+  // Prefer a patrol waypoint that leads away from the thief.
+  let bestIdx = gd.i, bestScore = -Infinity;
+  gd.path.forEach((p, i) => {
+    const d = Math.hypot(p.x - gd.x, p.z - gd.z);
+    if (d < 0.5) return;
+    const score = Math.hypot(p.x - P.x, p.z - P.z) - d * 0.25;
+    if (score > bestScore) { bestScore = score; bestIdx = i; }
+  });
+  gd.i = bestIdx;
+  if (gd.i === 0) gd.dir = 1;
+  else if (gd.i === gd.path.length - 1) gd.dir = -1;
+  gd.a = away;
+  gd.ch.root.rotation.y = away;
+}
+
+function answerQuiz(i) {
+  if (mode !== 'quiz' || !quiz || quiz.answered) return;
+  if (i < 0 || i >= quiz.answers.length) return;
+  quiz.answered = true;
+  const current = quiz;
+  const ok = current.answers[i].correct;
+  const buttons = [...$('quizAnswers').querySelectorAll('button')];
+  buttons.forEach((b, j) => {
+    b.disabled = true;
+    if (current.answers[j].correct) b.classList.add('correct');
+    else if (j === i) b.classList.add('wrong');
+  });
+  const fb = $('quizFeedback');
+  if (ok) {
+    correctAnswers++;
+    quizBonus += 100;
+    fb.textContent = 'Corect! Paznicul te lasă să pleci. +100 puncte';
+    fb.className = 'correct';
+    sfx.pick();
+    quizTimer = setTimeout(() => {
+      const guard = current.guard;
+      clearQuiz();
+      alarmT = 0;
+      detect = 0;
+      doorsLocked = false;
+      doorMeshes.forEach((d) => { d.visible = false; });
+      $('alarm').classList.remove('on');
+      guards.forEach((gd) => {
+        gd.state = 'patrol';
+        gd.lastSeen = null;
+        gd.searchT = 0;
+        gd.stuck = 0;
+        gd.wait = 0;
+        gd.cone.material.color.set('#ffe48c');
+        gd.cone.material.opacity = 0.26;
+        gd.beam.material.color.set('#ffe48c');
+      });
+      if (guard) {
+        turnGuardAway(guard);
+        guard.wait = 1.5;
+      }
+      invulnT = 4;
+      updateShield(0);
+      updateHud();
+      guide('');
+      mode = 'play';
+      msg('Ai scăpat! Alarma s-a oprit. Ești protejat 4 secunde.', 2.5);
+    }, 1000);
+  } else {
+    fb.textContent = 'Greșit! Răspunsul corect este: ' + current.entry[2] + '.';
+    fb.className = 'wrong';
+    tone(220, 0.3, 'sawtooth', 0.1, -100);
+    quizTimer = setTimeout(() => {
+      clearQuiz();
+      caught('Un paznic te-a prins!');
+    }, 1800);
+  }
+}
+
 function caught(why) {
   mode = 'over';
   sfx.caught();
@@ -1189,6 +1379,7 @@ function caught(why) {
 // ---------- Update Loop ----------
 function update(dt) {
   time += dt;
+  if (invulnT > 0) updateShield(dt);
 
   // Input relative to camera yaw
   let rawX = (keys.d || keys.arrowright ? 1 : 0) - (keys.a || keys.arrowleft ? 1 : 0);
@@ -1284,13 +1475,13 @@ function update(dt) {
     gd.ch.root.rotation.y = gd.a;
     animateChar(gd.ch, gd.phase, gMoving, false, true);
 
-    const v = sees(gd.x, gd.z, gd.a, GUARD_RANGE, GUARD_HALF, sneakMul * (alarmT > 0 ? 1.15 : 1));
+    const v = invulnT > 0 ? 0 : sees(gd.x, gd.z, gd.a, GUARD_RANGE, GUARD_HALF, sneakMul * (alarmT > 0 ? 1.15 : 1));
     if (v > 0) {
       vis = Math.max(vis, v * (gd.state === 'hunt' ? 1.55 : 1));
       gd.lastSeen = { x: P.x, z: P.z };
       if (gd.state !== 'hunt' && detect > 0.45) gd.state = 'hunt';
       if (gd.state === 'search') gd.state = 'hunt';
-      if (Math.hypot(P.x - gd.x, P.z - gd.z) < 0.95) return caught('Un paznic te-a prins!');
+      if (Math.hypot(P.x - gd.x, P.z - gd.z) < 0.95) return openQuiz(gd);
     }
     const col = v > 0 ? '#ff4a54' : gd.state !== 'patrol' ? '#ff9f40' : '#ffe48c';
     gd.cone.material.color.set(col);
@@ -1302,7 +1493,7 @@ function update(dt) {
   for (const c of cams) {
     c.a = c.base + Math.sin(time * 0.55 + c.ph) * c.sweep;
     c.g.rotation.y = c.a;
-    const v = sees(c.g.position.x, c.g.position.z, c.a, c.range, c.half, sneakMul);
+    const v = invulnT > 0 ? 0 : sees(c.g.position.x, c.g.position.z, c.a, c.range, c.half, sneakMul);
     if (v > 0) {
       vis = Math.max(vis, v * 0.9);
       c.cone.material.color.set('#ff2030');
@@ -1318,7 +1509,7 @@ function update(dt) {
     const on = ((time + l.ph) % 3.4) < 2.1;
     l.on = on;
     l.beams.forEach((b) => (b.visible = on));
-    if (on && Math.abs(P.z - l.z) < 0.34 && P.x > l.x1 - 0.12 && P.x < l.x2 + 0.12) {
+    if (on && invulnT <= 0 && Math.abs(P.z - l.z) < 0.34 && P.x > l.x1 - 0.12 && P.x < l.x2 + 0.12) {
       triggerAlarm('Ai atins un laser!');
       detect = Math.max(detect, 0.5);
     }
@@ -1569,7 +1760,7 @@ function showEnd(win, why) {
   showPanel();
   const timeBonus = win ? Math.max(0, Math.round(900 - time * 6)) : 0;
   const stealth = win ? Math.max(0, 600 - spotPenalty * 200) : 0;
-  const score = win ? money + timeBonus + stealth : Math.round(money * 0.5);
+  const score = (win ? money + timeBonus + stealth : Math.round(money * 0.5)) + quizBonus;
   let rec = false;
   if (win && score > best) {
     best = score;
@@ -1587,7 +1778,9 @@ function showEnd(win, why) {
     '<article>PRADĂ<b>' + money + ' lei</b></article>' +
     '<article>TIMP<b>' + fmt(time) + '</b></article>' +
     '<article>BONUS TIMP + FURIȘARE<b>' + (timeBonus + stealth) + '</b></article>' +
-    '<article>SCOR<b>' + score + '</b></article>';
+    '<article>SCOR<b>' + score + '</b></article>' +
+    '<article class="quiz-stat">Întrebări corecte: <b>' + correctAnswers + '</b>' +
+    (quizBonus ? '<span>Bonus întrebări: +' + quizBonus + '</span>' : '') + '</article>';
   $('go').hidden = false;
   $('go').textContent = win ? 'ÎNCĂ UN JAF' : 'ÎNCEARCĂ DIN NOU';
   $('resume').hidden = true;
@@ -1598,6 +1791,7 @@ $('go').onclick = start;
 $('resume').onclick = resume;
 $('quit').onclick = menu;
 $('menu').onclick = () => {
+  if (mode === 'quiz') return;
   if (mode === 'play') pause();
   else if (mode === 'pause') resume();
   else menu();
@@ -1625,6 +1819,8 @@ function loop(now) {
 
   if (mode === 'play') {
     update(dt);
+  } else if (mode === 'quiz') {
+    // Freeze the entire scene while the player answers.
   } else {
     const t = now * 0.001;
     loot.forEach((l, i) => { l.gem.rotation.y += dt * 1.2; l.gem.position.y = 1.55 + Math.sin(t * 2 + i) * 0.07; });
@@ -1654,6 +1850,17 @@ window.__heist = {
   set camYaw(v) { camYaw = v; },
   toggleCamMode,
   exit: () => ({ x: exitCenterX, z: exitCenterZ }),
+  triggerAlarm,
+  get quiz() { return quiz ? { question: quiz.entry[1], correct: quiz.answers.findIndex(a => a.correct), answered: quiz.answered } : null; },
+  snapshot: () => JSON.stringify({
+    time, detect, alarmT, loot: loot[0].gem.rotation.y,
+    guards: guards.map(g => [g.x, g.z, g.a, g.state]),
+    cams: cams.map(c => c.a), p: [P.x, P.z]
+  }),
+  get invulnT() { return invulnT; },
+  get doorsLocked() { return doorsLocked; },
+  get shield() { return shield.visible; },
+  get correctAnswers() { return correctAnswers; },
   start,
   caught: () => caught('Un paznic te-a prins!'),
 };
