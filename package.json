@@ -1,1 +1,14 @@
-{"name":"tifheist","version":"1.0.0","private":true,"scripts":{"build":"node bundle.cjs"},"dependencies":{"three":"0.160.0"}}
+{
+  "name": "tifheist",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": {
+    "build": "node build.cjs index.html"
+  },
+  "dependencies": {
+    "three": "0.160.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.0"
+  }
+}
