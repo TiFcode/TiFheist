@@ -873,6 +873,197 @@ const sfx = {
   step() { tone(95, 0.045, 'sine', 0.04); },
 };
 
+
+// ---------- Background ambience (real museum field recording) + alarm siren ----------
+// Ambience: "Atmos Museum quiet MET NYC.wav" by v_hazard, Freesound, CC0.
+const AMBIENCE_MP3_B64 = '__AMBIENCE_B64__';
+const AMBIENCE_VOL = 0.55;
+const SIREN_VOL = 0.16; // ~30% relative to the ambience level
+let ambBuffer = null, ambSource = null, ambGain = null, masterGain = null;
+let sirenGain = null, sirenNodes = null;
+let ambStarted = false, ambDecoding = false;
+let ambDecodeState = 'idle';
+let duckLevel = 1;
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function ensureMix() {
+  const ac = getAudio();
+  if (!ac || masterGain) return ac;
+  masterGain = ac.createGain();
+  masterGain.gain.value = muted ? 0 : 1;
+  masterGain.connect(ac.destination);
+  ambGain = ac.createGain();
+  ambGain.gain.value = 0;
+  ambGain.connect(masterGain);
+  sirenGain = ac.createGain();
+  sirenGain.gain.value = 0;
+  sirenGain.connect(masterGain);
+  return ac;
+}
+
+function startAmbience() {
+  const ac = ensureMix();
+  if (!ac || ambStarted || ambDecoding) { if (ambSource) return; if (ambStarted) return; }
+  ambDecoding = true;
+  ambDecodeState = 'decoding';
+  const bytes = b64ToBytes(AMBIENCE_MP3_B64);
+  const done = (buf) => {
+    ambDecoding = false;
+    ambBuffer = buf;
+    ambDecodeState = 'decoded';
+    if (ambSource) return;
+    ambSource = ac.createBufferSource();
+    ambSource.buffer = buf;
+    ambSource.loop = true;
+    ambSource.connect(ambGain);
+    ambSource.start();
+    ambStarted = true;
+    ambGain.gain.setTargetAtTime(AMBIENCE_VOL, ac.currentTime, 0.6);
+  };
+  const fail = (err) => { ambDecoding = false; ambDecodeState = 'error: ' + (err && err.message || err); };
+  try {
+    const pr = ac.decodeAudioData(bytes.buffer, done, fail);
+    if (pr && pr.then) pr.then(done, fail);
+  } catch (err) { fail(err); }
+}
+
+function buildSiren() {
+  const ac = ensureMix();
+  if (!ac || sirenNodes) return;
+  // Soft two-tone museum alarm: sine + gentle triangle, slow sweep, low-passed so it is not harsh.
+  const lp = ac.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.value = 1400;
+  lp.Q.value = 0.7;
+  const o1 = ac.createOscillator();
+  o1.type = 'sine';
+  o1.frequency.value = 640;
+  const o2 = ac.createOscillator();
+  o2.type = 'triangle';
+  o2.frequency.value = 640;
+  const g2 = ac.createGain();
+  g2.gain.value = 0.18;
+  const lfo = ac.createOscillator();
+  lfo.type = 'sine';
+  lfo.frequency.value = 0.55;
+  const lfoDepth = ac.createGain();
+  lfoDepth.gain.value = 150;
+  lfo.connect(lfoDepth);
+  lfoDepth.connect(o1.frequency);
+  lfoDepth.connect(o2.frequency);
+  // slow tremolo so it pulses like an alarm without being shrill
+  const trem = ac.createOscillator();
+  trem.type = 'sine';
+  trem.frequency.value = 1.1;
+  const tremDepth = ac.createGain();
+  tremDepth.gain.value = 0.35;
+  const body = ac.createGain();
+  body.gain.value = 0.65;
+  trem.connect(tremDepth);
+  tremDepth.connect(body.gain);
+  o1.connect(body);
+  o2.connect(g2).connect(body);
+  body.connect(lp).connect(sirenGain);
+  o1.start(); o2.start(); lfo.start(); trem.start();
+  sirenNodes = { o1, o2, lfo, trem };
+}
+
+let sirenLevel = 0;
+function updateAudioMix(dt) {
+  if (!AC) return;
+  const alarmOn = alarmT > 0 && (mode === 'play' || mode === 'quiz' || mode === 'pause');
+  if (alarmOn && !sirenNodes) buildSiren();
+  const target = alarmOn ? 1 : 0;
+  const rate = alarmOn ? 1.6 : 2.2;
+  sirenLevel += (target - sirenLevel) * Math.min(1, dt * rate);
+  if (!alarmOn && sirenLevel < 0.01) sirenLevel = 0;
+  if (sirenGain) sirenGain.gain.setTargetAtTime(sirenLevel * SIREN_VOL, AC.currentTime, 0.08);
+  if (ambGain && ambStarted) {
+    const duckTarget = ttsSpeaking ? 0.28 : 1;
+    duckLevel += (duckTarget - duckLevel) * Math.min(1, dt * 6);
+    ambGain.gain.setTargetAtTime(AMBIENCE_VOL * duckLevel, AC.currentTime, 0.1);
+  }
+}
+
+function applyMute() {
+  if (masterGain && AC) masterGain.gain.setTargetAtTime(muted ? 0 : 1, AC.currentTime, 0.03);
+  if (muted) stopSpeech();
+}
+
+function audioDebug() {
+  return {
+    decode: ambDecodeState,
+    started: ambStarted,
+    duration: ambBuffer ? ambBuffer.duration : 0,
+    channels: ambBuffer ? ambBuffer.numberOfChannels : 0,
+    sampleRate: ambBuffer ? ambBuffer.sampleRate : 0,
+    ambGain: ambGain ? ambGain.gain.value : null,
+    sirenGain: sirenGain ? sirenGain.gain.value : null,
+    sirenBuilt: !!sirenNodes,
+    master: masterGain ? masterGain.gain.value : null,
+    muted,
+    ctx: AC ? AC.state : null,
+    speaking: ttsSpeaking,
+  };
+}
+
+// ---------- Quiz TTS (Web Speech API, Romanian) ----------
+let ttsSpeaking = false;
+let ttsVoice = null;
+let ttsToken = 0;
+const ttsLog = [];
+function refreshVoices() {
+  try {
+    const vs = window.speechSynthesis ? speechSynthesis.getVoices() : [];
+    ttsVoice = vs.find((v) => /^ro[-_]RO$/i.test(v.lang)) || vs.find((v) => /^ro/i.test(v.lang)) || null;
+  } catch { ttsVoice = null; }
+}
+if (typeof window !== 'undefined' && window.speechSynthesis) {
+  refreshVoices();
+  try { speechSynthesis.addEventListener('voiceschanged', refreshVoices); } catch { speechSynthesis.onvoiceschanged = refreshVoices; }
+}
+
+function stopSpeech() {
+  ttsToken++;
+  ttsSpeaking = false;
+  try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch {}
+}
+
+function speakLines(lines) {
+  if (muted || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') return;
+  stopSpeech();
+  const token = ttsToken;
+  refreshVoices();
+  ttsSpeaking = true;
+  lines.forEach((text, i) => {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'ro-RO';
+    if (ttsVoice) u.voice = ttsVoice;
+    u.rate = 0.98;
+    u.pitch = 1;
+    u.volume = 1;
+    ttsLog.push({ text, lang: u.lang, voice: ttsVoice ? ttsVoice.name : null });
+    const last = i === lines.length - 1;
+    u.onend = () => { if (token === ttsToken && last) ttsSpeaking = false; };
+    u.onerror = () => { if (token === ttsToken) ttsSpeaking = false; };
+    try { speechSynthesis.speak(u); } catch { ttsSpeaking = false; }
+  });
+}
+
+function quizSpeechLines() {
+  if (!quiz) return [];
+  const lines = [quiz.entry[1]];
+  quiz.answers.forEach((a, i) => lines.push('Varianta ' + (i + 1) + ': ' + a.text));
+  return lines;
+}
+function speakQuiz() { speakLines(quizSpeechLines()); }
+
 // ---------- Game State ----------
 const P = { x: 0, z: 0, a: Math.PI, vx: 0, vz: 0, phase: 0, exitHint: 0 };
 let mode = 'menu';
@@ -882,10 +1073,20 @@ let money = 0;
 let time = 0;
 let detect = 0;
 let alarmT = 0;
-let camMode = 0; // 0 = 3rd-person chase, 1 = tactical high
-let camYaw = 0;
-let camPitch = 0.40;
-let camDist = 5.6;
+let camMode = 0; // 0 = 3rd-person chase (default), 1 = tactical high (kept, C)
+const CAM_DIST_DEFAULT = 9.0;   // noticeably further out than the old 5.6
+const CAM_DIST_MIN = 4.2;
+const CAM_DIST_MAX = 15.5;
+const CAM_PITCH_DEFAULT = 0.42;
+const CAM_RETURN_DELAY = 2.0;   // seconds without manual camera input before yaw eases back behind the thief
+let camYaw = 0;          // world yaw actually used by the camera
+let camOffset = 0;       // manual yaw offset relative to "behind the thief"
+let camPitch = CAM_PITCH_DEFAULT;
+let camDist = CAM_DIST_DEFAULT;
+let camUserZoom = CAM_DIST_DEFAULT; // zoom chosen by the player (kept across auto-return)
+let camIdle = 99;        // seconds since last manual camera input
+let camManualHold = 0;   // >0 while a manual camera control is held
+let camReturning = false;
 let spotPenalty = 0;
 let stepT = 0;
 let msgT = 0;
@@ -941,12 +1142,10 @@ function spawn() {
   invulnT = 0;
   updateShield(0);
   P.x = wx(9);
-  P.z = wz(14);
+  P.z = wz(12);
   P.a = Math.PI;
   P.vx = P.vz = P.phase = P.exitHint = 0;
-  camYaw = 0;
-  camPitch = 0.40;
-  camDist = 5.6;
+  resetCamera(true);
   lootCount = 0;
   money = 0;
   time = 0;
@@ -1002,6 +1201,7 @@ addEventListener('keydown', (e) => {
   if (k === 'shift') setSneak(true);
   if ((k === 'e' || k === ' ') && mode === 'play') act();
   if (k === 'c') toggleCamMode();
+  if (k === 'r' && !e.repeat) resetCamera(false);
   if (k === 'm') toggleMute();
   if (k === 'escape') {
     if (mode === 'play') pause();
@@ -1035,35 +1235,133 @@ $('camBtn').onclick = toggleCamMode;
 function toggleMute() {
   muted = !muted;
   $('mute').textContent = muted ? '🔇' : '🔊';
+  applyMute();
 }
 $('mute').onclick = toggleMute;
 
-// Mouse / touch camera orbit on canvas
-let orbitPtr = null;
-let orbitX = 0, orbitY = 0;
+// Mouse / touch camera orbit on canvas (one pointer) + pinch zoom (two pointers)
+const camPtrs = new Map();
+let pinchD = 0;
+function noteCamManual() { camIdle = 0; camReturning = false; }
+function orbitBy(dYaw) { camOffset = wrapAngle(camOffset + dYaw); noteCamManual(); }
+function zoomBy(factor) {
+  camUserZoom = Math.max(CAM_DIST_MIN, Math.min(CAM_DIST_MAX, camUserZoom * factor));
+  noteCamManual();
+}
+function wrapAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+function resetCamera(silent) {
+  camOffset = 0;
+  camUserZoom = CAM_DIST_DEFAULT;
+  camDist = CAM_DIST_DEFAULT;
+  camPitch = CAM_PITCH_DEFAULT;
+  camIdle = 99;
+  camReturning = false;
+  if (camMode !== 0) { camMode = 0; $('camBtn').textContent = 'CAMERĂ: CHASE'; }
+  camYaw = P.a + Math.PI;
+  if (!silent && mode === 'play') msg('Cameră implicită', 1.2);
+}
 canvas.addEventListener('pointerdown', (e) => {
-  if (mode !== 'play' || orbitPtr !== null) return;
-  orbitPtr = e.pointerId;
-  orbitX = e.clientX;
-  orbitY = e.clientY;
-  canvas.setPointerCapture(e.pointerId);
+  if (mode !== 'play') return;
+  camPtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  try { canvas.setPointerCapture(e.pointerId); } catch {}
+  if (camPtrs.size === 2) {
+    const [a, b] = [...camPtrs.values()];
+    pinchD = Math.hypot(a.x - b.x, a.y - b.y);
+  }
 });
 canvas.addEventListener('pointermove', (e) => {
-  if (e.pointerId !== orbitPtr) return;
-  const dx = e.clientX - orbitX;
-  const dy = e.clientY - orbitY;
-  orbitX = e.clientX;
-  orbitY = e.clientY;
-  camYaw -= dx * 0.0065;
-  camPitch = Math.max(0.18, Math.min(1.18, camPitch + dy * 0.005));
+  const p = camPtrs.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x;
+  const dy = e.clientY - p.y;
+  p.x = e.clientX;
+  p.y = e.clientY;
+  if (camPtrs.size >= 2) {
+    const [a, b] = [...camPtrs.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinchD > 10 && d > 10) zoomBy(pinchD / d);
+    pinchD = d;
+    return;
+  }
+  if (dx || dy) {
+    orbitBy(-dx * 0.0065);
+    camPitch = Math.max(0.18, Math.min(1.18, camPitch + dy * 0.005));
+  }
 });
-const endOrbit = (e) => { if (e.pointerId === orbitPtr) orbitPtr = null; };
+const endOrbit = (e) => { camPtrs.delete(e.pointerId); pinchD = 0; };
 canvas.addEventListener('pointerup', endOrbit);
 canvas.addEventListener('pointercancel', endOrbit);
 canvas.addEventListener('wheel', (e) => {
   if (mode !== 'play') return;
-  camDist = Math.max(3.6, Math.min(10.5, camDist + e.deltaY * 0.004));
-}, { passive: true });
+  e.preventDefault();
+  zoomBy(Math.exp(e.deltaY * 0.0012));
+}, { passive: false });
+
+// Held camera buttons / keys: orbit and zoom continuously while held
+const camHold = { left: false, right: false, zin: false, zout: false };
+function bindHold(id, key) {
+  const el = $(id);
+  if (!el) return;
+  const on = (e) => { e.preventDefault(); e.stopPropagation(); if (mode !== 'play') return; camHold[key] = true; try { el.setPointerCapture(e.pointerId); } catch {} };
+  const off = () => { camHold[key] = false; };
+  el.addEventListener('pointerdown', on);
+  el.addEventListener('pointerup', off);
+  el.addEventListener('pointercancel', off);
+  el.addEventListener('pointerleave', off);
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+bindHold('camLeft', 'left');
+bindHold('camRight', 'right');
+bindHold('camIn', 'zin');
+bindHold('camOut', 'zout');
+$('camReset').onclick = () => resetCamera(false);
+$('quizRepeat').onclick = (e) => {
+  e.stopPropagation();
+  if (mode !== 'quiz' || !quiz) return;
+  if (quiz.answered) {
+    const ok = quiz.answers.some((a, j) => a.correct && $('quizAnswers').children[j].classList.contains('correct')) && $('quizFeedback').classList.contains('correct');
+    speakLines(ok ? ['Corect!'] : ['Greșit, răspunsul corect era ' + quiz.entry[2] + '.']);
+  } else speakQuiz();
+};
+$('camResetM').onclick = (e) => { e.stopPropagation(); resetCamera(false); };
+
+function updateCameraControls(dt) {
+  if (mode !== 'play') { camHold.left = camHold.right = camHold.zin = camHold.zout = false; }
+  const left = camHold.left || keys.q || keys[','];
+  const right = camHold.right || keys.x || keys['.'];
+  const zin = camHold.zin || keys['+'] || keys['='] || keys.add;
+  const zout = camHold.zout || keys['-'] || keys._ || keys.subtract;
+  const orbitSpeed = 1.7; // rad/s
+  if (left) orbitBy(orbitSpeed * dt);
+  if (right) orbitBy(-orbitSpeed * dt);
+  if (zin) zoomBy(Math.exp(-0.9 * dt));
+  if (zout) zoomBy(Math.exp(0.9 * dt));
+  const dragging = camPtrs.size > 0;
+  if (dragging || left || right || zin || zout) camIdle = 0;
+  else camIdle += dt;
+
+  // Auto-follow: after 2 s without manual camera input, ease the manual offset back to 0
+  // (camera behind the thief). The chosen zoom is kept.
+  if (camIdle >= CAM_RETURN_DELAY && Math.abs(camOffset) > 0.0005) {
+    camReturning = true;
+    const k = 1 - Math.exp(-dt * 3.2);
+    camOffset -= camOffset * k;
+    if (Math.abs(camOffset) < 0.002) camOffset = 0;
+  } else if (Math.abs(camOffset) <= 0.0005) {
+    camReturning = false;
+  }
+  // Smooth zoom toward the player's chosen zoom
+  camDist += (camUserZoom - camDist) * (1 - Math.exp(-dt * 10));
+
+  // Always behind the thief's facing (+ manual offset)
+  const target = P.a + Math.PI + camOffset;
+  camYaw += wrapAngle(target - camYaw) * (1 - Math.exp(-dt * 9));
+  camYaw = wrapAngle(camYaw);
+}
 
 // Virtual touch joystick (mobile)
 const joy = { x: 0, y: 0, ptr: null, cx: 0, cy: 0, max: 42 };
@@ -1223,6 +1521,7 @@ function shuffle(arr) {
 }
 
 function clearQuiz() {
+  stopSpeech();
   if (quizTimer) clearTimeout(quizTimer);
   quizTimer = null;
   quiz = null;
@@ -1235,7 +1534,7 @@ function clearQuizInput() {
   joy.ptr = null;
   joy.x = joy.y = 0;
   joyKnob.style.transform = '';
-  orbitPtr = null;
+  camPtrs.clear();
   P.vx = P.vz = 0;
 }
 
@@ -1278,6 +1577,7 @@ function openQuiz(guard) {
   $('quiz').scrollTop = 0;
   document.body.classList.add('quiz-open');
   tone(330, 0.16, 'triangle', 0.12, -80);
+  speakQuiz();
 }
 
 function updateShield(dt) {
@@ -1324,10 +1624,12 @@ function answerQuiz(i) {
     else if (j === i) b.classList.add('wrong');
   });
   const fb = $('quizFeedback');
+  stopSpeech();
   if (ok) {
     correctAnswers++;
     quizBonus += 100;
     fb.textContent = 'Corect! Paznicul te lasă să pleci. +100 puncte';
+    speakLines(['Corect!']);
     fb.className = 'correct';
     sfx.pick();
     quizTimer = setTimeout(() => {
@@ -1361,6 +1663,7 @@ function answerQuiz(i) {
     }, 1000);
   } else {
     fb.textContent = 'Greșit! Răspunsul corect este: ' + current.entry[2] + '.';
+    speakLines(['Greșit, răspunsul corect era ' + current.entry[2] + '.']);
     fb.className = 'wrong';
     tone(220, 0.3, 'sawtooth', 0.1, -100);
     quizTimer = setTimeout(() => {
@@ -1604,7 +1907,7 @@ function updateCam(dt) {
     const dx = Math.sin(camYaw) * dist * Math.cos(pitch);
     const dy = Math.sin(pitch) * dist;
     const dz = Math.cos(camYaw) * dist * Math.cos(pitch);
-    desired = new THREE.Vector3(anchorX + dx, anchorY + dy, anchorZ + dz);
+    desired = collideCamera(anchorX, anchorY, anchorZ, anchorX + dx, anchorY + dy, anchorZ + dz).clone();
     look = new THREE.Vector3(anchorX, 0.9, anchorZ);
   } else {
     // Smooth 3rd-person over-the-shoulder chase camera
@@ -1723,6 +2026,7 @@ function drawMap() {
 function showPanel() { $('panel').hidden = false; }
 function start() {
   getAudio();
+  startAmbience();
   spawn();
   mode = 'play';
   $('panel').hidden = true;
@@ -1819,6 +2123,7 @@ function loop(now) {
 
   if (mode === 'play') {
     update(dt);
+    updateCameraControls(dt);
   } else if (mode === 'quiz') {
     // Freeze the entire scene while the player answers.
   } else {
@@ -1828,6 +2133,7 @@ function loop(now) {
     animateChar(thief, t * 2, 0, false, false);
   }
   updateCam(dt);
+  updateAudioMix(dt);
   updateMarkers();
   renderer.render(scene, camera);
   drawMap();
@@ -1863,4 +2169,13 @@ window.__heist = {
   get correctAnswers() { return correctAnswers; },
   start,
   caught: () => caught('Un paznic te-a prins!'),
+  camera: () => ({
+    yaw: camYaw, offset: camOffset, behind: wrapAngle(P.a + Math.PI), facing: P.a,
+    dist: camDist, userZoom: camUserZoom, pitch: camPitch, idle: camIdle, returning: camReturning,
+    mode: camMode, defaultDist: CAM_DIST_DEFAULT,
+    pos: camera.position.toArray(),
+  }),
+  resetCamera,
+  audio: () => audioDebug(),
+  tts: () => ttsLog.slice(),
 };
