@@ -1,0 +1,1 @@
+{"name":"tifheist","version":"1.0.0","private":true,"scripts":{"build":"node bundle.cjs"},"dependencies":{"three":"0.160.0"}}
