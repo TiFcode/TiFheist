@@ -1016,11 +1016,11 @@ let money = 0;
 let time = 0;
 let detect = 0;
 let alarmT = 0;
-let camMode = 0; // 0 = 3rd-person chase (default), 1 = tactical high (kept, C)
-const CAM_DIST_DEFAULT = 9.0;   // noticeably further out than the old 5.6
-const CAM_DIST_MIN = 4.2;
-const CAM_DIST_MAX = 15.5;
-const CAM_PITCH_DEFAULT = 0.42;
+// Single camera: tactical high angled view
+const CAM_DIST_DEFAULT = 14.0;
+const CAM_DIST_MIN = 7.0;
+const CAM_DIST_MAX = 23.0;
+const CAM_PITCH_DEFAULT = 0.95;
 const CAM_RETURN_DELAY = 2.0;   // seconds without manual camera input before yaw eases back behind the thief
 let camYaw = 0;          // world yaw actually used by the camera
 let camOffset = 0;       // manual yaw offset relative to "behind the thief"
@@ -1034,11 +1034,9 @@ let camReturnT = 0;
 let camAutoVel = 0;
 let turnVel = 0;
 const JOY_DEADZONE = 0.12;
-const CAR_TURN_RATE = 2.85;   // rad/s, about 163 degrees/s
 const FREE_TURN_RATE = 9.42;  // rad/s, about 540 degrees/s
 const PLAYER_RAD = 0.34;
-let controlMode = 'car'; // 'car' = Mașină (default), 'free' = Liber
-try { if (localStorage.getItem('tifHeistControl') === 'free') controlMode = 'free'; } catch {}
+try { localStorage.removeItem('tifHeistControl'); } catch {}
 let playerMoving = false;
 let stoppedT = 99;
 
@@ -1046,19 +1044,6 @@ function clearMovementInput() {
   turnVel = 0;
 }
 
-function updateControlLabel() {
-  const label = 'CONTROL: ' + (controlMode === 'car' ? 'MAȘINĂ' : 'LIBER');
-  if ($('ctrlBtn')) $('ctrlBtn').textContent = label;
-  if ($('ctrlBtnMenu')) $('ctrlBtnMenu').textContent = label;
-}
-function setControlMode(m) {
-  controlMode = m === 'free' ? 'free' : 'car';
-  try { localStorage.setItem('tifHeistControl', controlMode); } catch {}
-  clearMovementInput();
-  updateControlLabel();
-  if (mode === 'play') msg(controlMode === 'car' ? 'Control: Mașină — sus merge înainte, stânga/dreapta rotește' : 'Control: Liber — mergi în direcția joystick-ului', 2.2);
-}
-function toggleControlMode() { setControlMode(controlMode === 'car' ? 'free' : 'car'); }
 let spotPenalty = 0;
 let stepT = 0;
 let msgT = 0;
@@ -1173,9 +1158,7 @@ addEventListener('keydown', (e) => {
   if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
   if (k === 'shift') setSneak(true);
   if ((k === 'e' || k === ' ') && mode === 'play') act();
-  if (k === 'c') toggleCamMode();
   if (k === 'r' && !e.repeat) resetCamera(false);
-  if (k === 't' && !e.repeat && mode === 'play') toggleControlMode();
   if (k === 'm') toggleMute();
   if (k === 'escape') {
     if (mode === 'play') pause();
@@ -1200,12 +1183,6 @@ $('sneakBtn').onclick = () => setSneak(!sneak);
 $('tsneak').onclick = () => setSneak(!sneak);
 $('tact').onclick = () => { if (mode === 'play') act(); };
 
-function toggleCamMode() {
-  camMode = (camMode + 1) % 2;
-  $('camBtn').textContent = 'CAMERĂ: ' + (camMode === 0 ? 'CHASE' : 'TACTIC');
-}
-$('camBtn').onclick = toggleCamMode;
-
 function toggleMute() {
   muted = !muted;
   $('mute').textContent = muted ? '🔇' : '🔊';
@@ -1218,7 +1195,9 @@ const camPtrs = new Map();
 let pinchD = 0;
 function noteCamManual() { camIdle = 0; camReturning = false; }
 function orbitBy(dYaw) {
-  camOffset = wrapAngle(camOffset + dYaw);
+  camYaw = wrapAngle(camYaw + dYaw);
+  camOffset = wrapAngle(camYaw - (P.a + Math.PI));
+  camAutoVel = 0;
   noteCamManual();
 }
 function zoomBy(factor) {
@@ -1239,9 +1218,8 @@ function resetCamera(silent) {
   camReturning = false;
   camReturnT = 0;
   camAutoVel = 0;
-  if (camMode !== 0) { camMode = 0; $('camBtn').textContent = 'CAMERĂ: CHASE'; }
   camYaw = P.a + Math.PI;
-  if (!silent && mode === 'play') msg('Cameră implicită', 1.2);
+  if (!silent && mode === 'play') msg('Cameră centrată', 1.2);
 }
 canvas.addEventListener('pointerdown', (e) => {
   if (mode !== 'play') return;
@@ -1268,7 +1246,7 @@ canvas.addEventListener('pointermove', (e) => {
   }
   if (dx || dy) {
     orbitBy(-dx * 0.0065);
-    camPitch = Math.max(0.18, Math.min(1.18, camPitch + dy * 0.005));
+    camPitch = Math.max(0.55, Math.min(1.18, camPitch + dy * 0.005));
   }
 });
 const endOrbit = (e) => { camPtrs.delete(e.pointerId); pinchD = 0; };
@@ -1280,24 +1258,8 @@ canvas.addEventListener('wheel', (e) => {
   zoomBy(Math.exp(e.deltaY * 0.0012));
 }, { passive: false });
 
-// Held camera buttons / keys: orbit and zoom continuously while held
-const camHold = { left: false, right: false, zin: false, zout: false };
-function bindHold(id, key) {
-  const el = $(id);
-  if (!el) return;
-  const on = (e) => { e.preventDefault(); e.stopPropagation(); if (mode !== 'play') return; camHold[key] = true; try { el.setPointerCapture(e.pointerId); } catch {} };
-  const off = () => { camHold[key] = false; };
-  el.addEventListener('pointerdown', on);
-  el.addEventListener('pointerup', off);
-  el.addEventListener('pointercancel', off);
-  el.addEventListener('pointerleave', off);
-  el.addEventListener('contextmenu', (e) => e.preventDefault());
-}
-bindHold('camLeft', 'left');
-bindHold('camRight', 'right');
-bindHold('camIn', 'zin');
-bindHold('camOut', 'zout');
 $('camReset').onclick = () => resetCamera(false);
+$('camReset').addEventListener('click', () => $('camReset').blur());
 $('quizRepeat').onclick = (e) => {
   e.stopPropagation();
   if (mode !== 'quiz' || !quiz) return;
@@ -1306,17 +1268,11 @@ $('quizRepeat').onclick = (e) => {
     speakLines(ok ? ['Corect!'] : ['Greșit, răspunsul corect era ' + quiz.entry[2] + '.']);
   } else speakQuiz();
 };
-$('camResetM').onclick = (e) => { e.stopPropagation(); resetCamera(false); };
-if ($('ctrlBtn')) $('ctrlBtn').onclick = () => toggleControlMode();
-if ($('ctrlBtnMenu')) $('ctrlBtnMenu').onclick = () => toggleControlMode();
-updateControlLabel();
-
 function updateCameraControls(dt) {
-  if (mode !== 'play') { camHold.left = camHold.right = camHold.zin = camHold.zout = false; }
-  const left = camHold.left || keys.q || keys[','];
-  const right = camHold.right || keys.x || keys['.'];
-  const zin = camHold.zin || keys['+'] || keys['='] || keys.add;
-  const zout = camHold.zout || keys['-'] || keys._ || keys.subtract;
+  const left = keys.q || keys[','];
+  const right = keys.x || keys['.'];
+  const zin = keys['+'] || keys['='] || keys.add;
+  const zout = keys['-'] || keys._ || keys.subtract;
   const orbitSpeed = 1.7; // rad/s
   if (left) orbitBy(orbitSpeed * dt);
   if (right) orbitBy(-orbitSpeed * dt);
@@ -1326,52 +1282,41 @@ function updateCameraControls(dt) {
   if (dragging || left || right || zin || zout) camIdle = 0;
   else camIdle += dt;
 
-  // Liber: while the thief is moving, keep the camera's world direction fixed.
-  const holdFree = controlMode === 'free' && (playerMoving || stoppedT < CAM_RETURN_DELAY);
-  if (holdFree && !(dragging || left || right)) {
-    camOffset = wrapAngle(camYaw - (P.a + Math.PI));
-  }
-
-  // Auto-follow: after 2 s without manual camera input, ease the manual offset back to 0
-  // (camera behind the thief). The chosen zoom is kept.
-  // In Liber this also waits until the thief has been stopped for 2 s.
-  if (!holdFree && camIdle >= CAM_RETURN_DELAY && Math.abs(camOffset) > 0.0005) {
-    camReturning = true;
-    camReturnT += dt;
-    const r = Math.min(1, camReturnT / 0.65);
-    const ease = r * r * (3 - 2 * r);
-    const rate = Math.max(-1.6, Math.min(1.6, camOffset * 2.2)) * ease;
-    camOffset -= rate * dt;
-    if (Math.abs(camOffset) < 0.002) camOffset = 0;
+  // Only manual input changes the camera direction while the thief is moving.
+  const holdFree = playerMoving || stoppedT < CAM_RETURN_DELAY;
+  const diff = wrapAngle((P.a + Math.PI) - camYaw);
+  if (!holdFree && camIdle >= CAM_RETURN_DELAY && !(dragging)) {
+    if (Math.abs(diff) > 0.0005) {
+      camReturning = true;
+      camReturnT += dt;
+      const r = Math.min(1, camReturnT / 0.65);
+      const ease = r * r * (3 - 2 * r);
+      const targetVel = Math.max(-1.6, Math.min(1.6, diff * 2.2)) * ease;
+      camAutoVel = targetVel;
+      const step = targetVel * dt;
+      if (Math.abs(step) >= Math.abs(diff)) camYaw += diff;
+      else camYaw += step;
+    } else {
+      camReturning = false;
+      camAutoVel = 0;
+      camYaw = P.a + Math.PI;
+    }
+    if (Math.abs(wrapAngle((P.a + Math.PI) - camYaw)) < 0.002) {
+      camYaw = P.a + Math.PI;
+      camReturning = false;
+      camAutoVel = 0;
+    }
+    camPitch += (CAM_PITCH_DEFAULT - camPitch) * (1 - Math.exp(-dt * 2.2));
+    if (Math.abs(camPitch - CAM_PITCH_DEFAULT) < 0.001) camPitch = CAM_PITCH_DEFAULT;
   } else {
     camReturning = false;
     camReturnT = 0;
+    camAutoVel = 0;
   }
   // Smooth zoom toward the player's chosen zoom
   camDist += (camUserZoom - camDist) * (1 - Math.exp(-dt * 10));
-
-  // Always behind the thief's facing (+ manual offset)
-  const target = P.a + Math.PI + camOffset;
-  const diff = wrapAngle(target - camYaw);
-  if (dt > 0) {
-    if (dragging || left || right) {
-      const step = diff * (1 - Math.exp(-dt * 9));
-      camYaw += step;
-      camAutoVel = step / dt;
-    } else {
-      // Critically damped follow with limited angular speed: starts and settles gently.
-      const omega = 3.4;
-      const acc = omega * omega * diff - 2 * omega * camAutoVel;
-      camAutoVel += acc * dt;
-      camAutoVel = Math.max(-2.4, Math.min(2.4, camAutoVel));
-      camYaw += camAutoVel * dt;
-      if (Math.abs(diff) < 0.0005 && Math.abs(camAutoVel) < 0.005) {
-        camYaw = target;
-        camAutoVel = 0;
-      }
-    }
-  }
   camYaw = wrapAngle(camYaw);
+  camOffset = wrapAngle(camYaw - (P.a + Math.PI));
 }
 
 // Virtual touch joystick (mobile)
@@ -1771,40 +1716,22 @@ function update(dt) {
   let wantVX = 0, wantVZ = 0;
   let desiredTurn = 0;
 
-  if (controlMode === 'car') {
-    // Tank/car steering: up/down drive along the thief's facing, left/right rotate him.
-    const turnInput = rawX;          // + = right
-    const drive = -rawY;             // + = forward, - = backward
-    if (active) {
-      desiredTurn = turnInput * CAR_TURN_RATE;
-    }
-    const fwdX = Math.sin(P.a), fwdZ = Math.cos(P.a);
-    let speedCmd = 0;
-    if (drive > 0) speedCmd = drive * sp;
-    else if (drive < 0) speedCmd = drive * sp * 0.55; // backward is slower
-    wantVX = fwdX * speedCmd;
-    wantVZ = fwdZ * speedCmd;
-  } else {
-    // Free: move in the stick direction relative to the camera, turn quickly toward it.
-    const fwdX = -Math.sin(camYaw), fwdZ = -Math.cos(camYaw);
-    const rightX = Math.cos(camYaw), rightZ = -Math.sin(camYaw);
-    const ix = rightX * rawX - fwdX * rawY;
-    const iz = rightZ * rawX - fwdZ * rawY;
-    const amount = Math.min(1, Math.hypot(ix, iz));
-    if (active && amount > 0.0001) {
-      const want = Math.atan2(ix, iz);
-      const diff = angDiff(want, P.a);
-      desiredTurn = Math.max(-FREE_TURN_RATE, Math.min(FREE_TURN_RATE, diff * 14));
-      wantVX = (ix / Math.max(amount, 1e-6)) * amount * sp;
-      wantVZ = (iz / Math.max(amount, 1e-6)) * amount * sp;
-      // keep direction exact
-      wantVX = Math.sin(want) * amount * sp;
-      wantVZ = Math.cos(want) * amount * sp;
-    }
+  // Move in the stick direction relative to the camera, turn quickly toward it.
+  const fwdX = -Math.sin(camYaw), fwdZ = -Math.cos(camYaw);
+  const rightX = Math.cos(camYaw), rightZ = -Math.sin(camYaw);
+  const ix = rightX * rawX - fwdX * rawY;
+  const iz = rightZ * rawX - fwdZ * rawY;
+  const amount = Math.min(1, Math.hypot(ix, iz));
+  if (active && amount > 0.0001) {
+    const want = Math.atan2(ix, iz);
+    const diff = angDiff(want, P.a);
+    desiredTurn = Math.max(-FREE_TURN_RATE, Math.min(FREE_TURN_RATE, diff * 14));
+    wantVX = Math.sin(want) * amount * sp;
+    wantVZ = Math.cos(want) * amount * sp;
   }
 
   // Smooth, quick turning.
-  const turnEase = controlMode === 'car' ? 10 : 18;
+  const turnEase = 18;
   turnVel += (desiredTurn - turnVel) * (1 - Math.exp(-dt * turnEase));
   if (!active && Math.abs(turnVel) < 0.02) turnVel = 0;
   P.a = wrapAngle(P.a + turnVel * dt);
@@ -2016,22 +1943,16 @@ function updateCam(dt) {
     desired = collideCamera(anchorX, anchorY, anchorZ, anchorX + dx, anchorY + dy, anchorZ + dz).clone();
     const rightShift = innerWidth > 820 ? 1.15 : 0;
     look = new THREE.Vector3(anchorX + rightShift, 1.15, anchorZ);
-  } else if (camMode === 1) {
-    // Tactical high angled camera (still orbits with camYaw!)
-    const dist = 16.5;
-    const pitch = 0.92;
+  } else {
+    // Tactical high angled camera, looking at the thief.
+    const portrait = camera.aspect < 0.8 ? 1.12 : 1;
+    const dist = camDist * portrait;
+    const pitch = camPitch;
     const dx = Math.sin(camYaw) * dist * Math.cos(pitch);
     const dy = Math.sin(pitch) * dist;
     const dz = Math.cos(camYaw) * dist * Math.cos(pitch);
     desired = collideCamera(anchorX, anchorY, anchorZ, anchorX + dx, anchorY + dy, anchorZ + dz).clone();
     look = new THREE.Vector3(anchorX, 0.9, anchorZ);
-  } else {
-    // Smooth 3rd-person over-the-shoulder chase camera
-    const dx = Math.sin(camYaw) * camDist * Math.cos(camPitch);
-    const dy = Math.sin(camPitch) * camDist;
-    const dz = Math.cos(camYaw) * camDist * Math.cos(camPitch);
-    desired = collideCamera(anchorX, anchorY, anchorZ, anchorX + dx, anchorY + dy, anchorZ + dz).clone();
-    look = new THREE.Vector3(anchorX - Math.sin(camYaw) * 1.1, 1.35, anchorZ - Math.cos(camYaw) * 1.1);
   }
 
   const k = mode === 'menu' ? Math.min(1, dt * 6) : Math.min(1, dt * 10);
@@ -2147,7 +2068,11 @@ function start() {
   mode = 'play';
   $('panel').hidden = true;
   msg('Fură cele 6 comori și scapă pe IEȘIRE', 3);
-  camPos.set(P.x, 3.6, P.z + 5.2);
+  const startDist = CAM_DIST_DEFAULT * (camera.aspect < 0.8 ? 1.12 : 1);
+  camPos.copy(collideCamera(P.x, 1.45, P.z,
+    P.x + Math.sin(camYaw) * startDist * Math.cos(camPitch),
+    1.45 + startDist * Math.sin(camPitch),
+    P.z + Math.cos(camYaw) * startDist * Math.cos(camPitch)));
 }
 function pause() {
   mode = 'pause';
@@ -2273,7 +2198,6 @@ window.__heist = {
   get alarmT() { return alarmT; },
   get camYaw() { return camYaw; },
   set camYaw(v) { camYaw = v; },
-  toggleCamMode,
   exit: () => ({ x: exitCenterX, z: exitCenterZ }),
   triggerAlarm,
   get quiz() { return quiz ? { question: quiz.entry[1], correct: quiz.answers.findIndex(a => a.correct), answered: quiz.answered } : null; },
@@ -2291,14 +2215,12 @@ window.__heist = {
   camera: () => ({
     yaw: camYaw, offset: camOffset, behind: wrapAngle(P.a + Math.PI), facing: P.a,
     dist: camDist, userZoom: camUserZoom, pitch: camPitch, idle: camIdle, returning: camReturning,
-    mode: camMode, defaultDist: CAM_DIST_DEFAULT,
+    mode: 'tactical', defaultDist: CAM_DIST_DEFAULT,
     pos: camera.position.toArray(),
   }),
   resetCamera,
   audio: () => audioDebug(),
-  movement: () => ({ turnVel, joyX: joy.x, joyY: joy.y, joyMax: joy.max, camAutoVel, controlMode, moving: playerMoving, stoppedT, rad: PLAYER_RAD }),
-  setControlMode,
-  get controlMode() { return controlMode; },
+  movement: () => ({ turnVel, joyX: joy.x, joyY: joy.y, joyMax: joy.max, camAutoVel, moving: playerMoving, stoppedT, rad: PLAYER_RAD }),
   mapInfo: () => ({ MAP: MAP.slice(), TS, wx9: wx(9), wz12: wz(12) }),
   simulate: (seconds, dt = 1 / 60) => {
     const out = [];
