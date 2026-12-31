@@ -11,10 +11,18 @@ Jocul se oprește și primești o întrebare cu trei variante de răspuns. Într
 ## Cameră
 Camera este implicit mai depărtată și stă mereu în spatele hoțului, urmărindu-i direcția. O poți roti manual stânga/dreapta și poți face zoom. După 2 secunde fără control manual al camerei, rotația revine lin în spatele personajului, iar nivelul de zoom ales rămâne. Butonul „Cameră implicită” (sau tasta R) readuce și rotația, și zoomul implicit. Camera nu trece prin pereți, ca hoțul să rămână vizibil.
 
+## Control
+Implicit este modul **Mașină**: joystick-ul sau tastele sus merg înainte în direcția în care privește hoțul, jos merg înapoi mai încet, iar stânga/dreapta îl rotesc. Diagonalele combină mersul cu rotirea. Camera rămâne în spatele lui și îi urmărește direcția.
+
+Modul **Liber** este cel clasic: hoțul merge în direcția joystick-ului față de cameră și se întoarce repede spre acea direcție. Cât timp se mișcă, camera nu se rotește singură; revine în spatele lui după 2 secunde de la oprire.
+
+Butonul „Control: Mașină / Liber” din HUD și din meniu, sau tasta T, schimbă modul. Alegerea se salvează în browser.
+
+Pornirea și oprirea sunt rapide. La capătul joystick-ului, dacă nu ești furișat, hoțul aleargă puțin mai repede. Coliziunea cu pereții alunecă pe lângă ei, iar raza hoțului este mai mică, ca ușile să fie ușor de trecut.
+
 ## Comenzi
-- **Mișcare:** direcția camerei este memorată când începi să miști joystick-ul sau să ții apăsată o tastă de mișcare. Cât timp ții controlul, personajul păstrează direcția aleasă, chiar dacă camera îl urmărește. Pentru a porni față de noua poziție a camerei, eliberează controlul și mișcă-l din nou. Joystick-ul are o zonă neutră de 15%, iar mișcările mici sunt mai lente.
-- **Desktop:** W A S D / săgeți pentru mișcare relativă la cameră · Trage cu mouse-ul pentru a roti camera · Scroll sau + / − pentru zoom · Q / X sau , / . pentru a roti camera · R: cameră implicită · Shift: furișat · E / Spațiu: ia comoara · C: schimbă camera (Chase / Tactic) · M: sunet · Esc: pauză.
-- **Telefon / tabletă:** joystick virtual în stânga, trage pe ecran pentru a roti camera, pinch pentru zoom, butoanele ◀ ▶ 🔍+ 🔍− ⟲ pentru cameră, 🤫 pentru furișat și ✋ IA pentru a lua comoara.
+- **Desktop:** W / săgeată sus înainte, S / săgeată jos înapoi, A și D rotesc în modul Mașină · În modul Liber, WASD / săgeți mută relativ la cameră · Trage cu mouse-ul pentru a roti camera · Scroll sau + / − pentru zoom · Q / X sau , / . pentru a roti camera · R: cameră implicită · T: control Mașină/Liber · Shift: furișat · E / Spațiu: ia comoara · C: cameră tactică · M: sunet · Esc: pauză.
+- **Telefon / tabletă:** joystick mai mare în stânga jos, trage pe ecran pentru a roti camera, pinch pentru zoom, butoanele ◀ ▶ 🔍+ 🔍− ⟲ pentru cameră, 🤫 pentru furișat și ✋ IA pentru a lua comoara.
 
 ## Sunet
 La apăsarea butonului de start pornește un fond sonor real de muzeu, în buclă. Alarma este doar vizuală, fără sunet. Butonul de sunet (M) oprește tot, inclusiv citirea întrebărilor. În timpul citirii, fondul sonor este redus.

@@ -1032,17 +1032,33 @@ let camManualHold = 0;   // >0 while a manual camera control is held
 let camReturning = false;
 let camReturnT = 0;
 let camAutoVel = 0;
-let moveFrame = null;   // camera direction captured when movement starts
 let turnVel = 0;
-let joySmoothX = 0, joySmoothY = 0;
-const JOY_DEADZONE = 0.15;
-const MAX_TURN_RATE = 3.0; // rad/s, about 172 degrees/s
+const JOY_DEADZONE = 0.12;
+const CAR_TURN_RATE = 2.85;   // rad/s, about 163 degrees/s
+const FREE_TURN_RATE = 9.42;  // rad/s, about 540 degrees/s
+const PLAYER_RAD = 0.34;
+let controlMode = 'car'; // 'car' = Mașină (default), 'free' = Liber
+try { if (localStorage.getItem('tifHeistControl') === 'free') controlMode = 'free'; } catch {}
+let playerMoving = false;
+let stoppedT = 99;
 
 function clearMovementInput() {
-  moveFrame = null;
   turnVel = 0;
-  joySmoothX = joySmoothY = 0;
 }
+
+function updateControlLabel() {
+  const label = 'CONTROL: ' + (controlMode === 'car' ? 'MAȘINĂ' : 'LIBER');
+  if ($('ctrlBtn')) $('ctrlBtn').textContent = label;
+  if ($('ctrlBtnMenu')) $('ctrlBtnMenu').textContent = label;
+}
+function setControlMode(m) {
+  controlMode = m === 'free' ? 'free' : 'car';
+  try { localStorage.setItem('tifHeistControl', controlMode); } catch {}
+  clearMovementInput();
+  updateControlLabel();
+  if (mode === 'play') msg(controlMode === 'car' ? 'Control: Mașină — sus merge înainte, stânga/dreapta rotește' : 'Control: Liber — mergi în direcția joystick-ului', 2.2);
+}
+function toggleControlMode() { setControlMode(controlMode === 'car' ? 'free' : 'car'); }
 let spotPenalty = 0;
 let stepT = 0;
 let msgT = 0;
@@ -1159,6 +1175,7 @@ addEventListener('keydown', (e) => {
   if ((k === 'e' || k === ' ') && mode === 'play') act();
   if (k === 'c') toggleCamMode();
   if (k === 'r' && !e.repeat) resetCamera(false);
+  if (k === 't' && !e.repeat && mode === 'play') toggleControlMode();
   if (k === 'm') toggleMute();
   if (k === 'escape') {
     if (mode === 'play') pause();
@@ -1202,8 +1219,6 @@ let pinchD = 0;
 function noteCamManual() { camIdle = 0; camReturning = false; }
 function orbitBy(dYaw) {
   camOffset = wrapAngle(camOffset + dYaw);
-  // Only deliberate camera rotation changes the movement reference while held.
-  if (moveFrame !== null) moveFrame = wrapAngle(moveFrame + dYaw);
   noteCamManual();
 }
 function zoomBy(factor) {
@@ -1292,6 +1307,9 @@ $('quizRepeat').onclick = (e) => {
   } else speakQuiz();
 };
 $('camResetM').onclick = (e) => { e.stopPropagation(); resetCamera(false); };
+if ($('ctrlBtn')) $('ctrlBtn').onclick = () => toggleControlMode();
+if ($('ctrlBtnMenu')) $('ctrlBtnMenu').onclick = () => toggleControlMode();
+updateControlLabel();
 
 function updateCameraControls(dt) {
   if (mode !== 'play') { camHold.left = camHold.right = camHold.zin = camHold.zout = false; }
@@ -1308,9 +1326,16 @@ function updateCameraControls(dt) {
   if (dragging || left || right || zin || zout) camIdle = 0;
   else camIdle += dt;
 
+  // Liber: while the thief is moving, keep the camera's world direction fixed.
+  const holdFree = controlMode === 'free' && (playerMoving || stoppedT < CAM_RETURN_DELAY);
+  if (holdFree && !(dragging || left || right)) {
+    camOffset = wrapAngle(camYaw - (P.a + Math.PI));
+  }
+
   // Auto-follow: after 2 s without manual camera input, ease the manual offset back to 0
   // (camera behind the thief). The chosen zoom is kept.
-  if (camIdle >= CAM_RETURN_DELAY && Math.abs(camOffset) > 0.0005) {
+  // In Liber this also waits until the thief has been stopped for 2 s.
+  if (!holdFree && camIdle >= CAM_RETURN_DELAY && Math.abs(camOffset) > 0.0005) {
     camReturning = true;
     camReturnT += dt;
     const r = Math.min(1, camReturnT / 0.65);
@@ -1350,7 +1375,7 @@ function updateCameraControls(dt) {
 }
 
 // Virtual touch joystick (mobile)
-const joy = { x: 0, y: 0, ptr: null, cx: 0, cy: 0, max: 42 };
+const joy = { x: 0, y: 0, ptr: null, cx: 0, cy: 0, max: 56 };
 const joyZone = $('joyZone');
 const joyKnob = $('joyKnob');
 function updateJoy(px, py) {
@@ -1369,6 +1394,7 @@ joyZone.addEventListener('pointerdown', (e) => {
   joy.ptr = e.pointerId;
   joy.cx = rect.left + rect.width / 2;
   joy.cy = rect.top + rect.height / 2;
+  joy.max = Math.max(36, rect.width * 0.34);
   joyZone.setPointerCapture(e.pointerId);
   updateJoy(e.clientX, e.clientY);
 });
@@ -1404,6 +1430,55 @@ function blocked(x, z, rad) {
 function moveEnt(e, dx, dz, rad) {
   if (!blocked(e.x + dx, e.z, rad)) e.x += dx;
   if (!blocked(e.x, e.z + dz, rad)) e.z += dz;
+}
+
+// Circle vs. wall boxes, resolved along the contact normal so the thief slides
+// along walls and around corners instead of stopping.
+function resolveCircle(e, rad) {
+  for (let iter = 0; iter < 4; iter++) {
+    let pushed = false;
+    const c0 = Math.floor(e.x / TS + (COLS - 1) / 2 + 0.5);
+    const r0 = Math.floor(e.z / TS + (ROWS - 1) / 2 + 0.5);
+    for (let r = r0 - 1; r <= r0 + 1; r++) {
+      for (let c = c0 - 1; c <= c0 + 1; c++) {
+        if (!solid(c, r)) continue;
+        const cx = wx(c), cz = wz(r);
+        const minX = cx - TS / 2, maxX = cx + TS / 2;
+        const minZ = cz - TS / 2, maxZ = cz + TS / 2;
+        const nx = Math.max(minX, Math.min(e.x, maxX));
+        const nz = Math.max(minZ, Math.min(e.z, maxZ));
+        let dx = e.x - nx, dz = e.z - nz;
+        const d2 = dx * dx + dz * dz;
+        if (d2 >= rad * rad) continue;
+        if (d2 > 1e-8) {
+          const d = Math.sqrt(d2);
+          const push = rad - d + 0.001;
+          e.x += (dx / d) * push;
+          e.z += (dz / d) * push;
+        } else {
+          // Center is inside the box: leave through the nearest face.
+          const left = e.x - minX, right = maxX - e.x, top = e.z - minZ, bot = maxZ - e.z;
+          const m = Math.min(left, right, top, bot);
+          if (m === left) e.x = minX - rad - 0.001;
+          else if (m === right) e.x = maxX + rad + 0.001;
+          else if (m === top) e.z = minZ - rad - 0.001;
+          else e.z = maxZ + rad + 0.001;
+        }
+        pushed = true;
+      }
+    }
+    if (!pushed) break;
+  }
+}
+
+function movePlayer(dx, dz) {
+  const dist = Math.hypot(dx, dz);
+  const steps = Math.max(1, Math.ceil(dist / 0.12));
+  for (let i = 0; i < steps; i++) {
+    P.x += dx / steps;
+    P.z += dz / steps;
+    resolveCircle(P, PLAYER_RAD);
+  }
 }
 
 function los(x1, z1, x2, z2) {
@@ -1670,14 +1745,13 @@ function update(dt) {
   time += dt;
   if (invulnT > 0) updateShield(dt);
 
-  // Capture the camera direction when movement starts. Automatic camera rotation
-  // must not feed back into movement while the joystick or a movement key is held.
   const joyMag = Math.min(1, Math.hypot(joy.x, joy.y));
   const joyActive = joyMag > JOY_DEADZONE;
-  let jx = 0, jy = 0;
+  let jx = 0, jy = 0, joyN = 0;
   if (joyActive) {
-    const n = (joyMag - JOY_DEADZONE) / (1 - JOY_DEADZONE);
-    const curved = n * n;
+    joyN = (joyMag - JOY_DEADZONE) / (1 - JOY_DEADZONE);
+    // Mild curve: precise near the center, but responsive.
+    const curved = joyN * (0.45 + 0.55 * joyN);
     jx = joy.x / Math.hypot(joy.x, joy.y) * curved;
     jy = joy.y / Math.hypot(joy.x, joy.y) * curved;
   }
@@ -1685,80 +1759,70 @@ function update(dt) {
   const kx = (keys.d || keys.arrowright ? 1 : 0) - (keys.a || keys.arrowleft ? 1 : 0);
   const keyActive = kx !== 0 || ks !== 0;
   let rawX = 0, rawY = 0;
-  if (joyActive) {
-    const f = 1 - Math.exp(-dt * 9);
-    joySmoothX += (jx - joySmoothX) * f;
-    joySmoothY += (jy - joySmoothY) * f;
-    rawX = joySmoothX;
-    rawY = joySmoothY;
-  } else {
-    joySmoothX = joySmoothY = 0;
-    if (keyActive) { rawX = kx; rawY = ks; }
-  }
-  const active = joyActive || keyActive;
-  if (!active) moveFrame = null;
-  else if (moveFrame === null) moveFrame = camYaw;
-
+  if (joyActive) { rawX = jx; rawY = jy; }
+  else if (keyActive) { rawX = kx; rawY = ks; }
   const len = Math.hypot(rawX, rawY);
   if (len > 1) { rawX /= len; rawY /= len; }
+  const active = joyActive || keyActive;
 
-  const frame = moveFrame === null ? camYaw : moveFrame;
-  const fwdX = -Math.sin(frame), fwdZ = -Math.cos(frame);
-  const rightX = Math.cos(frame), rightZ = -Math.sin(frame);
-  const ix = rightX * rawX - fwdX * rawY;
-  const iz = rightZ * rawX - fwdZ * rawY;
-  const amount = Math.hypot(ix, iz);
-
-  const sp = sneak ? 2.5 : 4.9;
-  let targetSpeed = 0;
+  const walk = sneak ? 2.4 : 4.3;
+  const sprint = !sneak && joyActive && joyMag > 0.92;
+  const sp = sprint ? 5.8 : walk;
+  let wantVX = 0, wantVZ = 0;
   let desiredTurn = 0;
-  if (active && amount > 0.0001) {
-    const want = Math.atan2(ix, iz);
-    const diff = angDiff(want, P.a);
-    desiredTurn = Math.max(-MAX_TURN_RATE, Math.min(MAX_TURN_RATE, diff * 6));
-    if (joyActive) {
-      // Smaller joystick deflections also turn more gently.
-      const nJoy = (joyMag - JOY_DEADZONE) / (1 - JOY_DEADZONE);
-      const limit = MAX_TURN_RATE * (0.30 + 0.70 * nJoy);
-      desiredTurn = Math.max(-limit, Math.min(limit, desiredTurn));
-    }
-    // Ease into forward motion as the thief faces the chosen direction.
-    const align = Math.max(0, Math.cos(diff));
-    targetSpeed = amount * sp * (0.15 + 0.85 * align * align);
-  }
-  turnVel += (desiredTurn - turnVel) * (1 - Math.exp(-dt * 8));
-  turnVel = Math.max(-MAX_TURN_RATE, Math.min(MAX_TURN_RATE, turnVel));
-  let turnStep = turnVel * dt;
-  if (active && amount > 0.0001) {
-    const diff = angDiff(Math.atan2(ix, iz), P.a);
-    if (Math.abs(diff) < 0.003 || (Math.sign(turnStep) === Math.sign(diff) && Math.abs(turnStep) >= Math.abs(diff))) {
-      turnStep = diff;
-      turnVel = 0;
-    }
-  } else if (Math.abs(turnVel) < 0.01) {
-    turnStep = 0;
-    turnVel = 0;
-  }
-  P.a = wrapAngle(P.a + turnStep);
 
-  const prevSpeed = Math.hypot(P.vx, P.vz);
-  // Decelerate along the current direction when released, without reversing.
-  if (active && amount > 0.0001) {
-    const k = 1 - Math.exp(-dt * 7);
-    const nextSpeed = prevSpeed + (targetSpeed - prevSpeed) * k;
-    P.vx = Math.sin(P.a) * nextSpeed;
-    P.vz = Math.cos(P.a) * nextSpeed;
+  if (controlMode === 'car') {
+    // Tank/car steering: up/down drive along the thief's facing, left/right rotate him.
+    const turnInput = rawX;          // + = right
+    const drive = -rawY;             // + = forward, - = backward
+    if (active) {
+      desiredTurn = turnInput * CAR_TURN_RATE;
+    }
+    const fwdX = Math.sin(P.a), fwdZ = Math.cos(P.a);
+    let speedCmd = 0;
+    if (drive > 0) speedCmd = drive * sp;
+    else if (drive < 0) speedCmd = drive * sp * 0.55; // backward is slower
+    wantVX = fwdX * speedCmd;
+    wantVZ = fwdZ * speedCmd;
   } else {
-    const k = Math.exp(-dt * 9);
-    P.vx *= k;
-    P.vz *= k;
-    if (Math.hypot(P.vx, P.vz) < 0.01) P.vx = P.vz = 0;
+    // Free: move in the stick direction relative to the camera, turn quickly toward it.
+    const fwdX = -Math.sin(camYaw), fwdZ = -Math.cos(camYaw);
+    const rightX = Math.cos(camYaw), rightZ = -Math.sin(camYaw);
+    const ix = rightX * rawX - fwdX * rawY;
+    const iz = rightZ * rawX - fwdZ * rawY;
+    const amount = Math.min(1, Math.hypot(ix, iz));
+    if (active && amount > 0.0001) {
+      const want = Math.atan2(ix, iz);
+      const diff = angDiff(want, P.a);
+      desiredTurn = Math.max(-FREE_TURN_RATE, Math.min(FREE_TURN_RATE, diff * 14));
+      wantVX = (ix / Math.max(amount, 1e-6)) * amount * sp;
+      wantVZ = (iz / Math.max(amount, 1e-6)) * amount * sp;
+      // keep direction exact
+      wantVX = Math.sin(want) * amount * sp;
+      wantVZ = Math.cos(want) * amount * sp;
+    }
   }
-  moveEnt(P, P.vx * dt, P.vz * dt, 0.44);
+
+  // Smooth, quick turning.
+  const turnEase = controlMode === 'car' ? 10 : 18;
+  turnVel += (desiredTurn - turnVel) * (1 - Math.exp(-dt * turnEase));
+  if (!active && Math.abs(turnVel) < 0.02) turnVel = 0;
+  P.a = wrapAngle(P.a + turnVel * dt);
+
+  // Instant-feeling acceleration, about 0.1 s.
+  const accel = 1 - Math.exp(-dt / 0.08);
+  P.vx += (wantVX - P.vx) * accel;
+  P.vz += (wantVZ - P.vz) * accel;
+  if (!active && Math.hypot(P.vx, P.vz) < 0.03) P.vx = P.vz = 0;
+  movePlayer(P.vx * dt, P.vz * dt);
 
   const speed = Math.hypot(P.vx, P.vz);
+  playerMoving = active || speed > 0.2;
+  if (playerMoving) stoppedT = 0;
+  else stoppedT += dt;
+
   if (speed > 0.25) {
-    P.phase += dt * (sneak ? 6.5 : 10.5) * Math.min(1, speed / sp);
+    P.phase += dt * (sneak ? 6.5 : 10.5) * Math.min(1, speed / walk);
     stepT -= dt;
     if (stepT <= 0 && !sneak) { sfx.step(); stepT = 0.32; }
   } else {
@@ -2232,20 +2296,22 @@ window.__heist = {
   }),
   resetCamera,
   audio: () => audioDebug(),
-  movement: () => ({ frame: moveFrame, turnVel, joyX: joy.x, joyY: joy.y, joyMax: joy.max, camAutoVel }),
+  movement: () => ({ turnVel, joyX: joy.x, joyY: joy.y, joyMax: joy.max, camAutoVel, controlMode, moving: playerMoving, stoppedT, rad: PLAYER_RAD }),
+  setControlMode,
+  get controlMode() { return controlMode; },
+  mapInfo: () => ({ MAP: MAP.slice(), TS, wx9: wx(9), wz12: wz(12) }),
   simulate: (seconds, dt = 1 / 60) => {
     const out = [];
     const n = Math.round(seconds / dt);
     for (let i = 0; i < n; i++) {
       if (mode !== 'play') break;
       invulnT = Math.max(invulnT, 1);
-      // Keep the thief in an open area while measuring steering.
-      P.x = wx(9); P.z = wz(12);
+      if (!window.__simFree) { P.x = wx(9); P.z = wz(12); }
       const beforeA = P.a, beforeC = camYaw;
       update(dt);
       updateCameraControls(dt);
       out.push({ a: P.a, yaw: camYaw, da: wrapAngle(P.a - beforeA) / dt, dc: wrapAngle(camYaw - beforeC) / dt,
-        speed: Math.hypot(P.vx, P.vz), vx: P.vx, vz: P.vz, offset: camOffset, idle: camIdle });
+        speed: Math.hypot(P.vx, P.vz), vx: P.vx, vz: P.vz, offset: camOffset, idle: camIdle, x: P.x, z: P.z, stoppedT });
     }
     return out;
   },
