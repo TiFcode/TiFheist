@@ -12,15 +12,15 @@ Jocul se oprește și primești o întrebare cu trei variante de răspuns. Într
 Camera este implicit mai depărtată și stă mereu în spatele hoțului, urmărindu-i direcția. O poți roti manual stânga/dreapta și poți face zoom. După 2 secunde fără control manual al camerei, rotația revine lin în spatele personajului, iar nivelul de zoom ales rămâne. Butonul „Cameră implicită” (sau tasta R) readuce și rotația, și zoomul implicit. Camera nu trece prin pereți, ca hoțul să rămână vizibil.
 
 ## Comenzi
+- **Mișcare:** direcția camerei este memorată când începi să miști joystick-ul sau să ții apăsată o tastă de mișcare. Cât timp ții controlul, personajul păstrează direcția aleasă, chiar dacă camera îl urmărește. Pentru a porni față de noua poziție a camerei, eliberează controlul și mișcă-l din nou. Joystick-ul are o zonă neutră de 15%, iar mișcările mici sunt mai lente.
 - **Desktop:** W A S D / săgeți pentru mișcare relativă la cameră · Trage cu mouse-ul pentru a roti camera · Scroll sau + / − pentru zoom · Q / X sau , / . pentru a roti camera · R: cameră implicită · Shift: furișat · E / Spațiu: ia comoara · C: schimbă camera (Chase / Tactic) · M: sunet · Esc: pauză.
 - **Telefon / tabletă:** joystick virtual în stânga, trage pe ecran pentru a roti camera, pinch pentru zoom, butoanele ◀ ▶ 🔍+ 🔍− ⟲ pentru cameră, 🤫 pentru furișat și ✋ IA pentru a lua comoara.
 
 ## Sunet
-La apăsarea butonului de start pornește un fond sonor real de muzeu, în buclă. Cât timp alarma este activă se aude peste el o sirenă discretă, care se oprește când alarma se stinge. Butonul de sunet (M) oprește tot, inclusiv citirea întrebărilor. În timpul citirii, fondul sonor este redus.
+La apăsarea butonului de start pornește un fond sonor real de muzeu, în buclă. Alarma este doar vizuală, fără sunet. Butonul de sunet (M) oprește tot, inclusiv citirea întrebărilor. În timpul citirii, fondul sonor este redus.
 
 ## Credite audio
 - Fond sonor: [„Atmos Museum quiet MET NYC.wav”](https://freesound.org/people/v_hazard/sounds/441964/) de **v_hazard**, Freesound, licență [Creative Commons 0](https://creativecommons.org/publicdomain/zero/1.0/). Înregistrare reală în Metropolitan Museum of Art, New York. Folosită versiunea de previzualizare MP3, decupată, cu trecere lină pentru buclă, mono, 64 kbps, încorporată în `index.html`.
-- Sirena de alarmă este sintetizată în joc (Web Audio), nu este o înregistrare.
 
 ## Rulare și dezvoltare
 Deschide `index.html` sau servește folderul static. Fișierul conține întregul joc (Three.js și sunetul incluse) și funcționează și offline.

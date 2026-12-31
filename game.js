@@ -867,20 +867,17 @@ function tone(freq, dur = 0.15, type = 'sine', vol = 0.14, slide = 0) {
 }
 const sfx = {
   pick() { tone(880, 0.12, 'triangle', 0.18); setTimeout(() => tone(1320, 0.22, 'triangle', 0.18), 85); },
-  alarm() { tone(620, 0.48, 'sawtooth', 0.08, -260); },
   caught() { tone(290, 0.75, 'sawtooth', 0.15, -220); },
   win() { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'triangle', 0.17), i * 130)); },
   step() { tone(95, 0.045, 'sine', 0.04); },
 };
 
 
-// ---------- Background ambience (real museum field recording) + alarm siren ----------
+// ---------- Background ambience (real museum field recording) ----------
 // Ambience: "Atmos Museum quiet MET NYC.wav" by v_hazard, Freesound, CC0.
 const AMBIENCE_MP3_B64 = '__AMBIENCE_B64__';
 const AMBIENCE_VOL = 0.55;
-const SIREN_VOL = 0.16; // ~30% relative to the ambience level
 let ambBuffer = null, ambSource = null, ambGain = null, masterGain = null;
-let sirenGain = null, sirenNodes = null;
 let ambStarted = false, ambDecoding = false;
 let ambDecodeState = 'idle';
 let duckLevel = 1;
@@ -901,9 +898,6 @@ function ensureMix() {
   ambGain = ac.createGain();
   ambGain.gain.value = 0;
   ambGain.connect(masterGain);
-  sirenGain = ac.createGain();
-  sirenGain.gain.value = 0;
-  sirenGain.connect(masterGain);
   return ac;
 }
 
@@ -933,57 +927,8 @@ function startAmbience() {
   } catch (err) { fail(err); }
 }
 
-function buildSiren() {
-  const ac = ensureMix();
-  if (!ac || sirenNodes) return;
-  // Soft two-tone museum alarm: sine + gentle triangle, slow sweep, low-passed so it is not harsh.
-  const lp = ac.createBiquadFilter();
-  lp.type = 'lowpass';
-  lp.frequency.value = 1400;
-  lp.Q.value = 0.7;
-  const o1 = ac.createOscillator();
-  o1.type = 'sine';
-  o1.frequency.value = 640;
-  const o2 = ac.createOscillator();
-  o2.type = 'triangle';
-  o2.frequency.value = 640;
-  const g2 = ac.createGain();
-  g2.gain.value = 0.18;
-  const lfo = ac.createOscillator();
-  lfo.type = 'sine';
-  lfo.frequency.value = 0.55;
-  const lfoDepth = ac.createGain();
-  lfoDepth.gain.value = 150;
-  lfo.connect(lfoDepth);
-  lfoDepth.connect(o1.frequency);
-  lfoDepth.connect(o2.frequency);
-  // slow tremolo so it pulses like an alarm without being shrill
-  const trem = ac.createOscillator();
-  trem.type = 'sine';
-  trem.frequency.value = 1.1;
-  const tremDepth = ac.createGain();
-  tremDepth.gain.value = 0.35;
-  const body = ac.createGain();
-  body.gain.value = 0.65;
-  trem.connect(tremDepth);
-  tremDepth.connect(body.gain);
-  o1.connect(body);
-  o2.connect(g2).connect(body);
-  body.connect(lp).connect(sirenGain);
-  o1.start(); o2.start(); lfo.start(); trem.start();
-  sirenNodes = { o1, o2, lfo, trem };
-}
-
-let sirenLevel = 0;
 function updateAudioMix(dt) {
   if (!AC) return;
-  const alarmOn = alarmT > 0 && (mode === 'play' || mode === 'quiz' || mode === 'pause');
-  if (alarmOn && !sirenNodes) buildSiren();
-  const target = alarmOn ? 1 : 0;
-  const rate = alarmOn ? 1.6 : 2.2;
-  sirenLevel += (target - sirenLevel) * Math.min(1, dt * rate);
-  if (!alarmOn && sirenLevel < 0.01) sirenLevel = 0;
-  if (sirenGain) sirenGain.gain.setTargetAtTime(sirenLevel * SIREN_VOL, AC.currentTime, 0.08);
   if (ambGain && ambStarted) {
     const duckTarget = ttsSpeaking ? 0.28 : 1;
     duckLevel += (duckTarget - duckLevel) * Math.min(1, dt * 6);
@@ -1004,8 +949,6 @@ function audioDebug() {
     channels: ambBuffer ? ambBuffer.numberOfChannels : 0,
     sampleRate: ambBuffer ? ambBuffer.sampleRate : 0,
     ambGain: ambGain ? ambGain.gain.value : null,
-    sirenGain: sirenGain ? sirenGain.gain.value : null,
-    sirenBuilt: !!sirenNodes,
     master: masterGain ? masterGain.gain.value : null,
     muted,
     ctx: AC ? AC.state : null,
@@ -1087,6 +1030,19 @@ let camUserZoom = CAM_DIST_DEFAULT; // zoom chosen by the player (kept across au
 let camIdle = 99;        // seconds since last manual camera input
 let camManualHold = 0;   // >0 while a manual camera control is held
 let camReturning = false;
+let camReturnT = 0;
+let camAutoVel = 0;
+let moveFrame = null;   // camera direction captured when movement starts
+let turnVel = 0;
+let joySmoothX = 0, joySmoothY = 0;
+const JOY_DEADZONE = 0.15;
+const MAX_TURN_RATE = 3.0; // rad/s, about 172 degrees/s
+
+function clearMovementInput() {
+  moveFrame = null;
+  turnVel = 0;
+  joySmoothX = joySmoothY = 0;
+}
 let spotPenalty = 0;
 let stepT = 0;
 let msgT = 0;
@@ -1145,6 +1101,7 @@ function spawn() {
   P.z = wz(12);
   P.a = Math.PI;
   P.vx = P.vz = P.phase = P.exitHint = 0;
+  clearMovementInput();
   resetCamera(true);
   lootCount = 0;
   money = 0;
@@ -1243,7 +1200,12 @@ $('mute').onclick = toggleMute;
 const camPtrs = new Map();
 let pinchD = 0;
 function noteCamManual() { camIdle = 0; camReturning = false; }
-function orbitBy(dYaw) { camOffset = wrapAngle(camOffset + dYaw); noteCamManual(); }
+function orbitBy(dYaw) {
+  camOffset = wrapAngle(camOffset + dYaw);
+  // Only deliberate camera rotation changes the movement reference while held.
+  if (moveFrame !== null) moveFrame = wrapAngle(moveFrame + dYaw);
+  noteCamManual();
+}
 function zoomBy(factor) {
   camUserZoom = Math.max(CAM_DIST_MIN, Math.min(CAM_DIST_MAX, camUserZoom * factor));
   noteCamManual();
@@ -1260,6 +1222,8 @@ function resetCamera(silent) {
   camPitch = CAM_PITCH_DEFAULT;
   camIdle = 99;
   camReturning = false;
+  camReturnT = 0;
+  camAutoVel = 0;
   if (camMode !== 0) { camMode = 0; $('camBtn').textContent = 'CAMERĂ: CHASE'; }
   camYaw = P.a + Math.PI;
   if (!silent && mode === 'play') msg('Cameră implicită', 1.2);
@@ -1348,18 +1312,40 @@ function updateCameraControls(dt) {
   // (camera behind the thief). The chosen zoom is kept.
   if (camIdle >= CAM_RETURN_DELAY && Math.abs(camOffset) > 0.0005) {
     camReturning = true;
-    const k = 1 - Math.exp(-dt * 3.2);
-    camOffset -= camOffset * k;
+    camReturnT += dt;
+    const r = Math.min(1, camReturnT / 0.65);
+    const ease = r * r * (3 - 2 * r);
+    const rate = Math.max(-1.6, Math.min(1.6, camOffset * 2.2)) * ease;
+    camOffset -= rate * dt;
     if (Math.abs(camOffset) < 0.002) camOffset = 0;
-  } else if (Math.abs(camOffset) <= 0.0005) {
+  } else {
     camReturning = false;
+    camReturnT = 0;
   }
   // Smooth zoom toward the player's chosen zoom
   camDist += (camUserZoom - camDist) * (1 - Math.exp(-dt * 10));
 
   // Always behind the thief's facing (+ manual offset)
   const target = P.a + Math.PI + camOffset;
-  camYaw += wrapAngle(target - camYaw) * (1 - Math.exp(-dt * 9));
+  const diff = wrapAngle(target - camYaw);
+  if (dt > 0) {
+    if (dragging || left || right) {
+      const step = diff * (1 - Math.exp(-dt * 9));
+      camYaw += step;
+      camAutoVel = step / dt;
+    } else {
+      // Critically damped follow with limited angular speed: starts and settles gently.
+      const omega = 3.4;
+      const acc = omega * omega * diff - 2 * omega * camAutoVel;
+      camAutoVel += acc * dt;
+      camAutoVel = Math.max(-2.4, Math.min(2.4, camAutoVel));
+      camYaw += camAutoVel * dt;
+      if (Math.abs(diff) < 0.0005 && Math.abs(camAutoVel) < 0.005) {
+        camYaw = target;
+        camAutoVel = 0;
+      }
+    }
+  }
   camYaw = wrapAngle(camYaw);
 }
 
@@ -1487,7 +1473,6 @@ function triggerAlarm(why) {
   doorsLocked = true;
   doorMeshes.forEach((d) => (d.visible = true));
   spotPenalty++;
-  sfx.alarm();
   msg('🚨 ALARMĂ! ' + why, 2.5);
   guards.forEach((gd) => {
     gd.state = 'hunt';
@@ -1535,6 +1520,7 @@ function clearQuizInput() {
   joy.x = joy.y = 0;
   joyKnob.style.transform = '';
   camPtrs.clear();
+  clearMovementInput();
   P.vx = P.vz = 0;
 }
 
@@ -1684,28 +1670,94 @@ function update(dt) {
   time += dt;
   if (invulnT > 0) updateShield(dt);
 
-  // Input relative to camera yaw
-  let rawX = (keys.d || keys.arrowright ? 1 : 0) - (keys.a || keys.arrowleft ? 1 : 0);
-  let rawY = (keys.s || keys.arrowdown ? 1 : 0) - (keys.w || keys.arrowup ? 1 : 0);
-  if (Math.hypot(joy.x, joy.y) > 0.08) { rawX = joy.x; rawY = joy.y; }
+  // Capture the camera direction when movement starts. Automatic camera rotation
+  // must not feed back into movement while the joystick or a movement key is held.
+  const joyMag = Math.min(1, Math.hypot(joy.x, joy.y));
+  const joyActive = joyMag > JOY_DEADZONE;
+  let jx = 0, jy = 0;
+  if (joyActive) {
+    const n = (joyMag - JOY_DEADZONE) / (1 - JOY_DEADZONE);
+    const curved = n * n;
+    jx = joy.x / Math.hypot(joy.x, joy.y) * curved;
+    jy = joy.y / Math.hypot(joy.x, joy.y) * curved;
+  }
+  const ks = (keys.s || keys.arrowdown ? 1 : 0) - (keys.w || keys.arrowup ? 1 : 0);
+  const kx = (keys.d || keys.arrowright ? 1 : 0) - (keys.a || keys.arrowleft ? 1 : 0);
+  const keyActive = kx !== 0 || ks !== 0;
+  let rawX = 0, rawY = 0;
+  if (joyActive) {
+    const f = 1 - Math.exp(-dt * 9);
+    joySmoothX += (jx - joySmoothX) * f;
+    joySmoothY += (jy - joySmoothY) * f;
+    rawX = joySmoothX;
+    rawY = joySmoothY;
+  } else {
+    joySmoothX = joySmoothY = 0;
+    if (keyActive) { rawX = kx; rawY = ks; }
+  }
+  const active = joyActive || keyActive;
+  if (!active) moveFrame = null;
+  else if (moveFrame === null) moveFrame = camYaw;
+
   const len = Math.hypot(rawX, rawY);
   if (len > 1) { rawX /= len; rawY /= len; }
 
-  const fwdX = -Math.sin(camYaw), fwdZ = -Math.cos(camYaw);
-  const rightX = Math.cos(camYaw), rightZ = -Math.sin(camYaw);
+  const frame = moveFrame === null ? camYaw : moveFrame;
+  const fwdX = -Math.sin(frame), fwdZ = -Math.cos(frame);
+  const rightX = Math.cos(frame), rightZ = -Math.sin(frame);
   const ix = rightX * rawX - fwdX * rawY;
   const iz = rightZ * rawX - fwdZ * rawY;
+  const amount = Math.hypot(ix, iz);
 
   const sp = sneak ? 2.5 : 4.9;
-  const k = Math.min(1, dt * 12);
-  P.vx += (ix * sp - P.vx) * k;
-  P.vz += (iz * sp - P.vz) * k;
+  let targetSpeed = 0;
+  let desiredTurn = 0;
+  if (active && amount > 0.0001) {
+    const want = Math.atan2(ix, iz);
+    const diff = angDiff(want, P.a);
+    desiredTurn = Math.max(-MAX_TURN_RATE, Math.min(MAX_TURN_RATE, diff * 6));
+    if (joyActive) {
+      // Smaller joystick deflections also turn more gently.
+      const nJoy = (joyMag - JOY_DEADZONE) / (1 - JOY_DEADZONE);
+      const limit = MAX_TURN_RATE * (0.30 + 0.70 * nJoy);
+      desiredTurn = Math.max(-limit, Math.min(limit, desiredTurn));
+    }
+    // Ease into forward motion as the thief faces the chosen direction.
+    const align = Math.max(0, Math.cos(diff));
+    targetSpeed = amount * sp * (0.15 + 0.85 * align * align);
+  }
+  turnVel += (desiredTurn - turnVel) * (1 - Math.exp(-dt * 8));
+  turnVel = Math.max(-MAX_TURN_RATE, Math.min(MAX_TURN_RATE, turnVel));
+  let turnStep = turnVel * dt;
+  if (active && amount > 0.0001) {
+    const diff = angDiff(Math.atan2(ix, iz), P.a);
+    if (Math.abs(diff) < 0.003 || (Math.sign(turnStep) === Math.sign(diff) && Math.abs(turnStep) >= Math.abs(diff))) {
+      turnStep = diff;
+      turnVel = 0;
+    }
+  } else if (Math.abs(turnVel) < 0.01) {
+    turnStep = 0;
+    turnVel = 0;
+  }
+  P.a = wrapAngle(P.a + turnStep);
+
+  const prevSpeed = Math.hypot(P.vx, P.vz);
+  // Decelerate along the current direction when released, without reversing.
+  if (active && amount > 0.0001) {
+    const k = 1 - Math.exp(-dt * 7);
+    const nextSpeed = prevSpeed + (targetSpeed - prevSpeed) * k;
+    P.vx = Math.sin(P.a) * nextSpeed;
+    P.vz = Math.cos(P.a) * nextSpeed;
+  } else {
+    const k = Math.exp(-dt * 9);
+    P.vx *= k;
+    P.vz *= k;
+    if (Math.hypot(P.vx, P.vz) < 0.01) P.vx = P.vz = 0;
+  }
   moveEnt(P, P.vx * dt, P.vz * dt, 0.44);
 
   const speed = Math.hypot(P.vx, P.vz);
   if (speed > 0.25) {
-    const want = Math.atan2(P.vx, P.vz);
-    P.a += angDiff(want, P.a) * Math.min(1, dt * 14);
     P.phase += dt * (sneak ? 6.5 : 10.5) * Math.min(1, speed / sp);
     stepT -= dt;
     if (stepT <= 0 && !sneak) { sfx.step(); stepT = 0.32; }
@@ -2112,6 +2164,7 @@ function resize() {
 addEventListener('resize', resize);
 resize();
 
+let debugFrozen = false;
 let last = performance.now();
 let frames = 0, fpsAcc = 0, fps = 60;
 function loop(now) {
@@ -2122,8 +2175,10 @@ function loop(now) {
   if (fpsAcc >= 0.5) { fps = Math.round(frames / fpsAcc); frames = 0; fpsAcc = 0; }
 
   if (mode === 'play') {
-    update(dt);
-    updateCameraControls(dt);
+    if (!debugFrozen) {
+      update(dt);
+      updateCameraControls(dt);
+    }
   } else if (mode === 'quiz') {
     // Freeze the entire scene while the player answers.
   } else {
@@ -2177,5 +2232,23 @@ window.__heist = {
   }),
   resetCamera,
   audio: () => audioDebug(),
+  movement: () => ({ frame: moveFrame, turnVel, joyX: joy.x, joyY: joy.y, joyMax: joy.max, camAutoVel }),
+  simulate: (seconds, dt = 1 / 60) => {
+    const out = [];
+    const n = Math.round(seconds / dt);
+    for (let i = 0; i < n; i++) {
+      if (mode !== 'play') break;
+      invulnT = Math.max(invulnT, 1);
+      // Keep the thief in an open area while measuring steering.
+      P.x = wx(9); P.z = wz(12);
+      const beforeA = P.a, beforeC = camYaw;
+      update(dt);
+      updateCameraControls(dt);
+      out.push({ a: P.a, yaw: camYaw, da: wrapAngle(P.a - beforeA) / dt, dc: wrapAngle(camYaw - beforeC) / dt,
+        speed: Math.hypot(P.vx, P.vz), vx: P.vx, vz: P.vz, offset: camOffset, idle: camIdle });
+    }
+    return out;
+  },
+  freezeLoop: (v) => { debugFrozen = v; },
   tts: () => ttsLog.slice(),
 };
