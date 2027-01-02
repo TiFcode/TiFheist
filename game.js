@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { QUESTIONS } from './questions.js';
+import { VOICE_MP3_B64, VOICE_INDEX } from './voice/voice_data.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
 const $ = (id) => document.getElementById(id);
@@ -875,7 +876,7 @@ const sfx = {
 
 // ---------- Background ambience (real museum field recording) ----------
 // Ambience: "Atmos Museum quiet MET NYC.wav" by v_hazard, Freesound, CC0.
-const AMBIENCE_MP3_B64 = '__AMBIENCE_B64__';
+const AMBIENCE_MP3_B64 = (document.getElementById('packed-ambience') || {}).textContent || '__AMBIENCE_B64__';
 const AMBIENCE_VOL = 0.55;
 let ambBuffer = null, ambSource = null, ambGain = null, masterGain = null;
 let ambStarted = false, ambDecoding = false;
@@ -956,15 +957,27 @@ function audioDebug() {
   };
 }
 
-// ---------- Quiz TTS (Web Speech API, Romanian) ----------
+// ---------- Quiz voice: pre-rendered Romanian male guard voice (Piper ro_RO-mihai-medium) ----------
+// Clips are packed in one mono AAC file embedded as base64 and decoded lazily on the first quiz.
 let ttsSpeaking = false;
 let ttsVoice = null;
 let ttsToken = 0;
 const ttsLog = [];
+let voiceBuffer = null;
+let voiceState = 'idle'; // idle | decoding | ready | error
+let voiceDecodePromise = null;
+let voiceSources = [];
+let voiceQueue = [];      // clip ids of the current utterance sequence
+let voiceKind = null;     // 'quiz' | 'feedback'
+let voicePending = null;  // sequence waiting for the decode
+const voicePlayed = [];   // debug: clip ids actually started, in order
+
 function refreshVoices() {
   try {
     const vs = window.speechSynthesis ? speechSynthesis.getVoices() : [];
-    ttsVoice = vs.find((v) => /^ro[-_]RO$/i.test(v.lang)) || vs.find((v) => /^ro/i.test(v.lang)) || null;
+    const ro = vs.filter((v) => /^ro/i.test(v.lang));
+    const male = ro.find((v) => /male|b[aă]rbat|mihai|andrei|ionu[tț]|george|emil|masculin/i.test(v.name) && !/female/i.test(v.name));
+    ttsVoice = male || ro.find((v) => /^ro[-_]RO$/i.test(v.lang)) || ro[0] || null;
   } catch { ttsVoice = null; }
 }
 if (typeof window !== 'undefined' && window.speechSynthesis) {
@@ -972,26 +985,71 @@ if (typeof window !== 'undefined' && window.speechSynthesis) {
   try { speechSynthesis.addEventListener('voiceschanged', refreshVoices); } catch { speechSynthesis.onvoiceschanged = refreshVoices; }
 }
 
+function ensureVoice() {
+  if (voiceState === 'ready' || voiceState === 'error') return voiceDecodePromise || Promise.resolve();
+  if (voiceDecodePromise) return voiceDecodePromise;
+  const ac = ensureMix();
+  if (!ac) { voiceState = 'error'; return Promise.resolve(); }
+  voiceState = 'decoding';
+  voiceDecodePromise = new Promise((resolve) => {
+    const done = (buf) => {
+      voiceBuffer = buf;
+      voiceState = 'ready';
+      resolve();
+      if (voicePending) {
+        const p = voicePending;
+        voicePending = null;
+        if (p.token === ttsToken && !muted) playVoiceClips(p.ids, p.token);
+      }
+    };
+    const fail = () => {
+      voiceState = 'error';
+      resolve();
+      if (voicePending) {
+        const p = voicePending;
+        voicePending = null;
+        if (p.token === ttsToken && !muted) speakFallback(p.lines, p.token);
+      }
+    };
+    try {
+      const bytes = b64ToBytes((document.getElementById('packed-voice') || {}).textContent || VOICE_MP3_B64);
+      const pr = ac.decodeAudioData(bytes.buffer, done, fail);
+      if (pr && pr.then) pr.then(done, fail);
+    } catch { fail(); }
+  });
+  return voiceDecodePromise;
+}
+
+function stopVoiceSources() {
+  for (const src of voiceSources) {
+    try { src.onended = null; src.stop(); } catch {}
+    try { src.disconnect(); } catch {}
+  }
+  voiceSources = [];
+}
+
 function stopSpeech() {
   ttsToken++;
   ttsSpeaking = false;
+  voicePending = null;
+  voiceQueue = [];
+  stopVoiceSources();
   try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch {}
 }
 
-function speakLines(lines) {
-  if (muted || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') return;
-  stopSpeech();
-  const token = ttsToken;
+// Last-resort fallback: browser speech synthesis, normal pitch and rate.
+function speakFallback(lines, token) {
+  if (muted || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') { ttsSpeaking = false; return; }
   refreshVoices();
   ttsSpeaking = true;
   lines.forEach((text, i) => {
     const u = new SpeechSynthesisUtterance(text);
     u.lang = 'ro-RO';
     if (ttsVoice) u.voice = ttsVoice;
-    u.rate = 0.98;
+    u.rate = 1;
     u.pitch = 1;
     u.volume = 1;
-    ttsLog.push({ text, lang: u.lang, voice: ttsVoice ? ttsVoice.name : null });
+    ttsLog.push({ text, lang: u.lang, voice: ttsVoice ? ttsVoice.name : null, fallback: true });
     const last = i === lines.length - 1;
     u.onend = () => { if (token === ttsToken && last) ttsSpeaking = false; };
     u.onerror = () => { if (token === ttsToken) ttsSpeaking = false; };
@@ -999,13 +1057,77 @@ function speakLines(lines) {
   });
 }
 
-function quizSpeechLines() {
-  if (!quiz) return [];
-  const lines = [quiz.entry[1]];
-  quiz.answers.forEach((a, i) => lines.push('Varianta ' + (i + 1) + ': ' + a.text));
-  return lines;
+function playVoiceClips(ids, token) {
+  const ac = ensureMix();
+  if (!ac || !voiceBuffer || muted || token !== ttsToken) { ttsSpeaking = false; return; }
+  const sr = VOICE_INDEX.sr;
+  const ratio = voiceBuffer.sampleRate / sr;
+  let t = ac.currentTime + 0.06;
+  const sources = [];
+  ids.forEach((id) => {
+    const c = VOICE_INDEX.clips[id];
+    if (!c) return;
+    const src = ac.createBufferSource();
+    src.buffer = voiceBuffer;
+    src.connect(masterGain);
+    const offset = (c[0] * ratio) / voiceBuffer.sampleRate;
+    const dur = c[1] / sr;
+    src.start(t, offset, dur + 0.02);
+    const gap = /^v[123]$/.test(id) ? 0.1 : 0.38;
+    t += dur + gap;
+    sources.push(src);
+    voicePlayed.push(id);
+  });
+  voiceSources = sources;
+  ttsSpeaking = sources.length > 0;
+  const last = sources[sources.length - 1];
+  if (last) last.onended = () => { if (token === ttsToken) { ttsSpeaking = false; voiceSources = []; } };
 }
-function speakQuiz() { speakLines(quizSpeechLines()); }
+
+// seq: { ids: [...clip ids], lines: [...texts for fallback], kind }
+function speakSequence(seq) {
+  if (muted) return;
+  stopSpeech();
+  const token = ttsToken;
+  voiceQueue = seq.ids.slice();
+  voiceKind = seq.kind;
+  ttsLog.push({ clips: seq.ids.slice(), lines: seq.lines.slice(), kind: seq.kind });
+  if (voiceState === 'ready') playVoiceClips(seq.ids, token);
+  else if (voiceState === 'error') speakFallback(seq.lines, token);
+  else {
+    ttsSpeaking = true;
+    voicePending = { ids: seq.ids, lines: seq.lines, token };
+    ensureVoice();
+  }
+}
+
+function answerClip(text) {
+  return VOICE_INDEX.answers[text] || null;
+}
+
+function quizSequence() {
+  if (!quiz) return null;
+  const qi = QUESTIONS.indexOf(quiz.entry);
+  const ids = ['intro'];
+  const lines = ['Răspunde corect și te las să pleci.'];
+  if (qi >= 0) ids.push('q' + qi);
+  lines.push(quiz.entry[1]);
+  quiz.answers.forEach((a, i) => {
+    const ac = answerClip(a.text);
+    if (ac) ids.push('v' + (i + 1), ac);
+    lines.push('Varianta ' + (i + 1) + ': ' + a.text);
+  });
+  return { ids, lines, kind: 'quiz' };
+}
+function speakQuiz() { const s = quizSequence(); if (s) speakSequence(s); }
+
+function feedbackSequence(ok, entry) {
+  if (ok) return { ids: ['ok', 'ok2'], lines: ['Corect!', 'Bine, de data asta scapi.'], kind: 'feedback' };
+  const ids = ['bad'];
+  const ac = answerClip(entry[2]);
+  if (ac) ids.push(ac);
+  return { ids, lines: ['Greșit! Răspunsul corect era: ' + entry[2]], kind: 'feedback' };
+}
 
 // ---------- Game State ----------
 const P = { x: 0, z: 0, a: Math.PI, vx: 0, vz: 0, phase: 0, exitHint: 0 };
@@ -1092,6 +1214,7 @@ function guide(t, danger = false) {
 }
 
 function spawn() {
+  stopSpeech();
   clearQuiz();
   quizDeck = shuffle(QUESTIONS.slice());
   correctAnswers = 0;
@@ -1265,7 +1388,7 @@ $('quizRepeat').onclick = (e) => {
   if (mode !== 'quiz' || !quiz) return;
   if (quiz.answered) {
     const ok = quiz.answers.some((a, j) => a.correct && $('quizAnswers').children[j].classList.contains('correct')) && $('quizFeedback').classList.contains('correct');
-    speakLines(ok ? ['Corect!'] : ['Greșit, răspunsul corect era ' + quiz.entry[2] + '.']);
+    speakSequence(feedbackSequence(ok, quiz.entry));
   } else speakQuiz();
 };
 function updateCameraControls(dt) {
@@ -1526,7 +1649,8 @@ function shuffle(arr) {
 }
 
 function clearQuiz() {
-  stopSpeech();
+  // Feedback lines may finish after the quiz panel closes; anything else is stopped.
+  if (voiceKind !== 'feedback' || !ttsSpeaking) stopSpeech();
   if (quizTimer) clearTimeout(quizTimer);
   quizTimer = null;
   quiz = null;
@@ -1635,7 +1759,7 @@ function answerQuiz(i) {
     correctAnswers++;
     quizBonus += 100;
     fb.textContent = 'Corect! Paznicul te lasă să pleci. +100 puncte';
-    speakLines(['Corect!']);
+    speakSequence(feedbackSequence(true, current.entry));
     fb.className = 'correct';
     sfx.pick();
     quizTimer = setTimeout(() => {
@@ -1669,7 +1793,7 @@ function answerQuiz(i) {
     }, 1000);
   } else {
     fb.textContent = 'Greșit! Răspunsul corect este: ' + current.entry[2] + '.';
-    speakLines(['Greșit, răspunsul corect era ' + current.entry[2] + '.']);
+    speakSequence(feedbackSequence(false, current.entry));
     fb.className = 'wrong';
     tone(220, 0.3, 'sawtooth', 0.1, -100);
     quizTimer = setTimeout(() => {
@@ -2239,4 +2363,9 @@ window.__heist = {
   },
   freezeLoop: (v) => { debugFrozen = v; },
   tts: () => ttsLog.slice(),
+  voice: () => ({ state: voiceState, speaking: ttsSpeaking, kind: voiceKind, queue: voiceQueue.slice(), played: voicePlayed.slice(),
+    active: voiceSources.length, pending: !!voicePending, duration: voiceBuffer ? voiceBuffer.duration : 0, sampleRate: voiceBuffer ? voiceBuffer.sampleRate : 0,
+    ctxTime: AC ? AC.currentTime : 0 }),
+  voiceResetPlayed: () => { voicePlayed.length = 0; },
+  ensureVoice,
 };
